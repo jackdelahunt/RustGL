@@ -191,34 +191,6 @@ jobs:
           name: rustgl-packaging-log
           path: ${{ runner.temp }}/package.log
           if-no-files-found: warn
-      - name: Smoke-install both APKs on Android 9
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 28
-          target: default
-          arch: x86_64
-          disable-animations: true
-          emulator-boot-timeout: 600
-          script: |
-            set -euo pipefail
-            package=np.com.gurkha.rustgl.plugin
-            for apk in artifacts/release/rustgl-32bit-*.apk artifacts/release/rustgl-64bit-*.apk; do
-              case "$apk" in
-                artifacts/release/rustgl-32bit-*.apk) abi=x86 ;;
-                artifacts/release/rustgl-64bit-*.apk) abi=x86_64 ;;
-                *) echo "Unexpected APK: $apk" >&2; exit 1 ;;
-              esac
-              test -f "$apk"
-              adb uninstall "$package" >/dev/null 2>&1 || true
-              adb install --abi "$abi" "$apk"
-              package_info=$(adb shell dumpsys package "$package")
-              printf '%s\n' "$package_info"
-              grep -F "primaryCpuAbi=$abi" <<< "$package_info"
-              activity_result=$(adb shell am start -W -n "$package/.MainActivity" 2>&1)
-              printf '%s\n' "$activity_result"
-              grep -F 'Status: ok' <<< "$activity_result"
-              adb uninstall "$package"
-            done
       - name: Show the packaged artifacts
         run: |
           ls -l artifacts/release

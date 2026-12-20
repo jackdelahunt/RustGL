@@ -84,8 +84,8 @@ Install, selection and honest limitations: **[docs/ANDROID_APKS.md](docs/ANDROID
 
 GitHub Actions does all of it (`.github/workflows/android.yml`): host renderer
 tests against Mesa software GLES, a `cargo-ndk` build for four ABIs, two APKs
-split by bitness, ABI/contract verification, and an Android 9 emulator install
-smoke test for both variants; a `v*` tag publishes the APKs with checksums.
+split by bitness, and Android SDK verification of each archive's ABI group,
+signature, manifest and launcher contracts; a `v*` tag publishes them with checksums.
 
 Locally, with Rust, the Android NDK and the Android SDK:
 
