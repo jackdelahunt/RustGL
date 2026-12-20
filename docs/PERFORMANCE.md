@@ -162,7 +162,8 @@ accordingly:
 | `glDrawElementsBaseVertex` present | the driver's entry point | CPU re-base (item 4 above) |
 | `GL_KHR_parallel_shader_compile` | overlapping compiles (item 3) | synchronous compile, unchanged |
 | ES 3.2 / `GL_EXT_texture_buffer` / `GL_OES_texture_buffer` | texture-buffer shaders | the shader is translated for what the driver has, or rejected with a logged reason instead of rendering blank |
-| ES 3.1+ compute, indirect draw, texture view | passthrough | not advertised, so the game never picks the path |
+| ES 3.1+ compute | translated to ESSL 310/320 from the measured GLES tier | rejected on ES 3.0 with the unsupported requirement logged |
+| indirect draw / texture view | forwarded when ES version or extension supports it | alias hidden so the game does not select an unsupported path |
 
 The changes above are deliberately on the paths that cost the *most* on
 weak hardware rather than the paths that only matter at the top end: a
@@ -212,24 +213,26 @@ compile or compiled and then collapsed the entire world into one place.
 | OptiFine 1.7.10-1.12.2 (GLSL 120, `gl_FragData` MRT, `texture2DLod`, `sampler2DShadow`) | fixed-function arrays + the builtins above | compiles on a real driver and the geometry is now fed; **not run on a device** |
 | Iris / Sodium 1.16+ (GLSL 330, `texelFetch` on depth attachments, MRT, uniform blocks) | modern attribute/uniform path | compiles; the game feeds these itself, as before |
 
-Unsupported stages and features - geometry, tessellation, compute, image
-load/store, SSBOs - are still rejected with a logged reason rather than silently
-rendering blank. That is deliberate: a pack that needs one of them will not work
-here, and it says so in the log instead of showing you a black screen.
+Geometry and tessellation stages remain unsupported and are rejected with a logged reason.
+Compute shaders are translated to ESSL 310/320 only on a measured ES 3.1/3.2 context; an ES
+3.0 device rejects them. The relevant image-load/store and SSBO aliases are likewise gated
+on actual driver support. This is a limited translation path, not a claim that every desktop
+GL 4.x compute or shader-pack feature works on every mobile driver.
 
 
 ## Shaders actually compile
 
 "Compiles" here means the driver compiled it, not that the shim shrugged:
 
-* `rustgl/crates/shader-translate/tests/mc_shader_fixtures.rs` holds twenty
-  real shader dialects: vanilla 1.21.10 terrain (vertex + fragment, std140
+* `rustgl/crates/shader-translate/tests/mc_shader_fixtures.rs` holds 25
+  driver-compiled shader fixtures: vanilla 1.21.10 terrain (vertex + fragment, std140
   uniform blocks), 1.21.10 lightmap, 1.21.7 and 1.20.1 position/colour,
   1.12.2 blur, Iris/OptiFine `gbuffers_terrain` (vertex + fragment) and
   `composite`, a Sodium-style chunk shader, a 1.12.2 `attribute`/`varying`
   vertex shader and a 1.17 entity fragment shader - plus the capability-matrix
-  fixtures for buffer samplers, explicit UBO bindings, `#moj_import` handling
-  and geometry/tessellation/compute rejection.
+  fixtures for buffer samplers, explicit UBO bindings, `#moj_import` handling,
+  geometry/tessellation rejection, ES 3.1/3.2 compute translation, and Sodium's
+  inactive quoted-`#error` Mali lexer workaround.
 * `rustgl/tests/render_smoke.py` compiles every one of them through the
   renderer's own `glShaderSource` on a real GLES driver (Mesa, software), in
   three configurations: default, with `GL_EXT_buffer_storage` disabled, and

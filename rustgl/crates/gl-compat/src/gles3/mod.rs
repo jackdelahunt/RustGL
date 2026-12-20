@@ -8,6 +8,8 @@
 use crate::driver_fn_cached;
 use renderer_core::parse_es_version;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 /// Extension name as a NUL-terminated byte string, so it can be compared directly against
 /// what the driver reports from `glGetStringi`.
@@ -253,21 +255,76 @@ pub fn probe() -> GlesCapabilities {
     caps
 }
 
-/// Cached result of [`probe`]. Safe to call before a context exists: it returns an invalid
-/// `GlesCapabilities` in that case, and the next call after a context exists re-probes.
+/// A valid capability snapshot belongs to the current EGL context generation. Keep the
+/// immutable snapshots leaked so callers can hold `&'static` references without a read lock;
+/// there are only a handful of contexts in a launcher process, and each snapshot is small.
+#[derive(Clone, Copy)]
+struct CachedCapabilities {
+    generation: u32,
+    snapshot: &'static GlesCapabilities,
+}
+
+static CAPS_CACHE: OnceLock<RwLock<Option<CachedCapabilities>>> = OnceLock::new();
+static EMPTY_CAPS: OnceLock<GlesCapabilities> = OnceLock::new();
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Cached result of [`probe`]. A failed probe is deliberately not cached: launchers can query
+/// GL before a context is current, and a later call must then probe the real device instead of
+/// permanently inheriting empty capabilities. Successful snapshots are refreshed whenever
+/// [`invalidate`] observes an EGL context switch.
 pub fn caps() -> &'static GlesCapabilities {
-    static CAPS: std::sync::OnceLock<GlesCapabilities> = std::sync::OnceLock::new();
-    CAPS.get_or_init(probe)
+    let cache = CAPS_CACHE.get_or_init(|| RwLock::new(None));
+    loop {
+        let generation = GENERATION.load(Ordering::Acquire);
+        {
+            let cached = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(snapshot) = *cached {
+                if snapshot.generation == generation {
+                    return snapshot.snapshot;
+                }
+            }
+        }
+
+        let mut cached = cache.write().unwrap_or_else(|e| e.into_inner());
+        let generation = GENERATION.load(Ordering::Acquire);
+        if let Some(snapshot) = *cached {
+            if snapshot.generation == generation {
+                return snapshot.snapshot;
+            }
+        }
+
+        let measured = probe();
+        if !measured.valid {
+            // A context may have become current while the probe was running. Retry against
+            // that generation; otherwise leave the cache empty so the next call can retry.
+            if GENERATION.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            return EMPTY_CAPS.get_or_init(GlesCapabilities::default);
+        }
+        if GENERATION.load(Ordering::Acquire) != generation {
+            // The context changed during the query. Do not publish its limits/extensions as
+            // the current context's capabilities.
+            continue;
+        }
+
+        let snapshot: &'static GlesCapabilities = Box::leak(Box::new(measured));
+        *cached = Some(CachedCapabilities { generation, snapshot });
+        return snapshot;
+    }
 }
 
-/// Drops the cached probe so the next [`caps`] call re-measures. Used when the GL context
-/// changes, alongside the driver entry-point cache.
+/// Generation number for other caches derived from the current GL context.
+#[inline]
+pub(crate) fn generation() -> u32 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Invalidates the capability snapshot after an EGL context switch. The next [`caps`] call
+/// measures the newly-current driver/context.
 pub fn invalidate() {
-    // OnceLock cannot be reset, so the generation counter is what makes staleness detectable.
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
-
-static GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Compatibility aliases this layer may advertise, filtered by what the device can do.
 ///
@@ -277,10 +334,9 @@ static GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 pub fn supported_aliases(c: &GlesCapabilities) -> Vec<&'static [u8]> {
     let mut out: Vec<&'static [u8]> = Vec::new();
     // Always available in ES 3.0 core, or backed by this crate rather than the driver.
-    const CORE: [&[u8]; 16] = [
+    const CORE: [&[u8]; 15] = [
         ext!("GL_ARB_vertex_array_object"),
         ext!("GL_ARB_explicit_attrib_location"),
-        ext!("GL_ARB_explicit_uniform_location"),
         ext!("GL_ARB_texture_storage"),
         ext!("GL_ARB_copy_buffer"),
         ext!("GL_ARB_sync"),
@@ -299,14 +355,28 @@ pub fn supported_aliases(c: &GlesCapabilities) -> Vec<&'static [u8]> {
         ext!("GL_KHR_robustness"),
     ];
     out.extend_from_slice(&CORE);
-    // glVertexAttribDivisor is ES 3.1, or the OES extension on 3.0.
-    if c.es_at_least(3, 1) || c.has(ext!("GL_OES_vertex_array_object")) {
+    // Uniform `layout(location=...)` is not part of ES 3.0 core. It needs the driver
+    // extension: advertising the ARB spelling unconditionally makes stricter Mali compilers
+    // reject shaders that other vendors happen to accept as an undocumented extension.
+    if c.has(ext!("GL_EXT_explicit_uniform_location")) {
+        out.push(ext!("GL_ARB_explicit_uniform_location"));
+    }
+    // ES 3.0 already includes instanced draws and glVertexAttribDivisor. On an ES 2.x
+    // context, require both EXT halves before advertising the desktop alias; a VAO extension
+    // alone does not provide instancing.
+    let has_instancing = c.es_at_least(3, 0)
+        || (c.has(ext!("GL_EXT_instanced_arrays"))
+            && c.has(ext!("GL_EXT_draw_instanced")));
+    if has_instancing {
         out.push(ext!("GL_ARB_instanced_arrays"));
         out.push(ext!("GL_ARB_draw_instanced"));
     }
-    // Uniform buffer objects and mapped ranges are ES 3.1 (or the EXT on 3.0).
-    if c.es_at_least(3, 1) || c.has(ext!("GL_EXT_uniform_buffer_object")) {
+    // UBOs and glMapBufferRange are both core in ES 3.0. Keep their extension fallbacks
+    // separate for a pre-3.0 context, since the UBO extension does not imply map-range.
+    if c.es_at_least(3, 0) || c.has(ext!("GL_EXT_uniform_buffer_object")) {
         out.push(ext!("GL_ARB_uniform_buffer_object"));
+    }
+    if c.es_at_least(3, 0) || c.has(ext!("GL_EXT_map_buffer_range")) {
         out.push(ext!("GL_ARB_map_buffer_range"));
     }
     // Program interface queries are ES 3.1.
@@ -320,10 +390,7 @@ pub fn supported_aliases(c: &GlesCapabilities) -> Vec<&'static [u8]> {
     if c.has(ext!("GL_EXT_clip_control")) {
         out.push(ext!("GL_ARB_clip_control"));
     }
-    if texture_barrier_supported(
-        c,
-        unsafe { driver_fn_cached::<unsafe extern "C" fn()>("glTextureBarrier").is_some() },
-    ) {
+    if texture_barrier_supported(c) {
         out.push(ext!("GL_ARB_texture_barrier"));
     }
     // Only claim what the driver actually reports and can actually do.
@@ -407,11 +474,15 @@ pub fn supported_aliases(c: &GlesCapabilities) -> Vec<&'static [u8]> {
     out
 }
 
-fn texture_barrier_supported(c: &GlesCapabilities, has_entry_point: bool) -> bool {
-    has_entry_point || c.has(ext!("GL_NV_texture_barrier"))
+fn texture_barrier_supported(c: &GlesCapabilities) -> bool {
+    if c.has(ext!("GL_ARB_texture_barrier")) || c.has(ext!("GL_NV_texture_barrier")) {
+        return true;
+    }
+    // GLES dispatch libraries can return non-null stubs for desktop-only names. The core
+    // spelling is a capability on desktop GL 4.5, not a reliable extension test on ES.
+    !c.version_string.trim_start().starts_with("OpenGL ES")
+        && parse_es_version(&c.version_string).is_some_and(|version| version >= (4, 5))
 }
-
-use std::sync::atomic::Ordering;
 
 #[cfg(test)]
 mod tests {
@@ -445,14 +516,21 @@ mod tests {
     }
 
     #[test]
-    fn always_on_aliases_are_offered_without_any_probe() {
-        let c = caps_with(&[], 3, 0, 0);
-        let a = advertised(&c);
-        assert!(a.contains(&"GL_ARB_vertex_array_object".to_string()));
-        assert!(a.contains(&"GL_ARB_sync".to_string()));
-        // These need ES 3.1 and must not be offered on 3.0.
-        assert!(!a.contains(&"GL_ARB_instanced_arrays".to_string()));
-        assert!(!a.contains(&"GL_ARB_uniform_buffer_object".to_string()));
+    fn es_30_core_features_are_advertised_without_extensions() {
+        // ES 3.0 includes instancing, UBOs and map-buffer-range. Older Mali drivers often
+        // expose ES 3.0 rather than 3.1/3.2; omitting these aliases makes shader packs and
+        // mods incorrectly treat the corresponding core features as unavailable.
+        let a = advertised(&caps_with(&[], 3, 0, 0));
+        for expected in [
+            "GL_ARB_vertex_array_object",
+            "GL_ARB_sync",
+            "GL_ARB_instanced_arrays",
+            "GL_ARB_draw_instanced",
+            "GL_ARB_uniform_buffer_object",
+            "GL_ARB_map_buffer_range",
+        ] {
+            assert!(a.contains(&expected.to_string()), "{expected} missing on ES 3.0");
+        }
         assert!(!a.contains(&"GL_ARB_program_interface_query".to_string()));
     }
 
@@ -471,32 +549,63 @@ mod tests {
     }
 
     #[test]
-    fn texture_barrier_alias_requires_a_barrier_entry_point_or_extension() {
-        assert!(!texture_barrier_supported(
-            &caps_with(&[], 3, 1, 0),
-            false
-        ));
-        assert!(texture_barrier_supported(
-            &caps_with(&[], 3, 0, 0),
-            true
-        ));
-        assert!(texture_barrier_supported(
-            &caps_with(&[b"GL_NV_texture_barrier\0"], 3, 0, 0),
-            false
-        ));
+    fn explicit_uniform_locations_are_not_assumed_on_gles() {
+        for version in [(3, 0), (3, 1), (3, 2)] {
+            let a = advertised(&caps_with(&[], version.0, version.1, 0));
+            assert!(
+                !a.contains(&"GL_ARB_explicit_uniform_location".to_string()),
+                "uniform locations were claimed on ES {}.{} without the extension",
+                version.0,
+                version.1
+            );
+        }
+        let a = advertised(&caps_with(&[b"GL_EXT_explicit_uniform_location\0"], 3, 0, 0));
+        assert!(a.contains(&"GL_ARB_explicit_uniform_location".to_string()));
     }
 
     #[test]
-    fn extensions_rescue_version_gated_aliases_on_es_30() {
-        // ES 3.0 with the OES extension can still do instanced draws and UBOs.
-        let a = advertised(&caps_with(
-            &[b"GL_OES_vertex_array_object\0", b"GL_EXT_uniform_buffer_object\0"],
+    fn texture_barrier_alias_requires_an_extension_or_desktop_core_version() {
+        assert!(!texture_barrier_supported(&caps_with(&[], 3, 1, 0)));
+        assert!(texture_barrier_supported(&caps_with(
+            &[b"GL_NV_texture_barrier\0"],
             3,
             0,
             0,
+        )));
+        let mut desktop = caps_with(&[], 4, 5, 0);
+        desktop.version_string = "4.5 (Core Profile) Mesa".into();
+        assert!(texture_barrier_supported(&desktop));
+        let mut gles = caps_with(&[], 3, 2, 0);
+        gles.version_string = "OpenGL ES 3.2 Mesa".into();
+        assert!(!texture_barrier_supported(&gles));
+    }
+
+    #[test]
+    fn extension_fallbacks_require_the_features_they_alias() {
+        let a = advertised(&caps_with(
+            &[
+                b"GL_EXT_instanced_arrays\0",
+                b"GL_EXT_draw_instanced\0",
+                b"GL_EXT_uniform_buffer_object\0",
+                b"GL_EXT_map_buffer_range\0",
+            ],
+            2,
+            0,
+            0,
         ));
-        assert!(a.contains(&"GL_ARB_instanced_arrays".to_string()));
-        assert!(a.contains(&"GL_ARB_uniform_buffer_object".to_string()));
+        for expected in [
+            "GL_ARB_instanced_arrays",
+            "GL_ARB_draw_instanced",
+            "GL_ARB_uniform_buffer_object",
+            "GL_ARB_map_buffer_range",
+        ] {
+            assert!(a.contains(&expected.to_string()), "{expected} missing with its EXT support");
+        }
+
+        let incomplete = advertised(&caps_with(&[b"GL_EXT_instanced_arrays\0"], 2, 0, 0));
+        assert!(!incomplete.contains(&"GL_ARB_instanced_arrays".to_string()));
+        assert!(!incomplete.contains(&"GL_ARB_draw_instanced".to_string()));
+        assert!(!incomplete.contains(&"GL_ARB_map_buffer_range".to_string()));
     }
 
     #[test]

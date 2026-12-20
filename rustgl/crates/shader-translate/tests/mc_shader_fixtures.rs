@@ -625,6 +625,19 @@ void main() {
 }
 "#;
 
+/// Sodium's compressed-vertex guard has an inactive `#error` branch with a quoted message.
+/// This pins the reported Mali lexer workaround: the translator strips quotes but preserves
+/// the directive. Mesa smoke coverage checks the rewrite, not the behavior of a physical Mali.
+const SODIUM_ERROR_DIRECTIVE_VSH_MALI: &str = r#"#version 300 es
+precision highp float;
+#define USE_VERTEX_COMPRESSION
+#ifdef USE_VERTEX_COMPRESSION
+void main() { gl_Position = vec4(0.0); }
+#else
+#error "Vertex compression must be enabled"
+#endif
+"#;
+
 /// Minecraft 1.12.2 `block.vsh`: `#version 120` with `attribute` / `varying`, the oldest
 /// dialect the game still ships in 1.7-1.12 modpacks.
 const LEGACY_VSH_1_12_2: &str = r#"#version 120
@@ -697,6 +710,14 @@ fn sodium_chunk_shader_keeps_its_uniform_block() {
     assert!(out.contains("layout(std140) uniform ChunkOffset"), "{out}");
     assert!(out.contains("vec4 u_ChunkOffset;"), "{out}");
     assert!(out.contains("u_ModelViewProjectionMatrix * vec4(position, 1.0)"), "{out}");
+}
+
+#[test]
+fn sodium_inactive_error_directive_is_safe_for_mali_lexers() {
+    let out = assert_ok(SODIUM_ERROR_DIRECTIVE_VSH_MALI);
+    assert!(!out.contains('"'), "quoted #error message survived: {out}");
+    assert!(out.contains("#error Vertex compression must be enabled"), "{out}");
+    assert!(out.contains("#ifdef USE_VERTEX_COMPRESSION"), "{out}");
 }
 
 #[test]

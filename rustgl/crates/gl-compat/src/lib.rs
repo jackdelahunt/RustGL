@@ -532,10 +532,11 @@ const GL_MAJOR_VERSION: u32 = 0x821B;
 const GL_MINOR_VERSION: u32 = 0x821C;
 pub(crate) const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 
-/// The widest claim the layer ever makes, and the one an OpenGL ES 3.2 driver underneath
-/// can actually back.
-static SPOOF_VERSION: &[u8] = b"4.5 (Core Profile) RustGL\0";
-static SPOOF_GLSL: &[u8] = b"4.50\0";
+/// A conservative provisional claim used only before a live context can be probed. Do not
+/// claim 4.5 here: a version query made before `eglMakeCurrent` must not make the game select
+/// compute/image paths that an as-yet-unseen Mali or other GLES driver may not support.
+static FALLBACK_VERSION: &[u8] = b"3.3 (Core Profile) RustGL\0";
+static FALLBACK_GLSL: &[u8] = b"3.30\0";
 
 /// Whether the layer reports a compatibility version at all. Always on - it is the number
 /// it reports that varies, see [`claimed_version`].
@@ -557,8 +558,9 @@ fn spoof_gl() -> bool {
 /// Claiming 4.5 unconditionally is what this did before, and it is an ES 3.0 or ES 3.1
 /// driver that pays for it: the game asks for compute shaders, image load/store or
 /// indirect draws the driver cannot do, and what comes back is a program that will not
-/// build, or an entry point that is not there. Older Mali parts are exactly those drivers,
-/// which is how the same build can work on an Adreno and fail on a Mali.
+/// build, or an entry point that is not there. Some older Mali parts report ES 3.0/3.1, so
+/// this is one plausible way the same build can work on PowerVR and fail on Mali; a device
+/// log is still needed to confirm the cause of any individual report.
 fn claimed_version() -> (i32, i32, &'static [u8], &'static [u8]) {
     // Escape hatch for triage: RENDERER_GL_VERSION=33 or 43 forces a lower claim without
     // a rebuild, which is how you find out whether a game that reports a failed OpenGL
@@ -583,9 +585,14 @@ fn claimed_version() -> (i32, i32, &'static [u8], &'static [u8]) {
     }
     let caps = gles3::caps();
     if !caps.valid {
-        // Nothing has been measured yet - no context has been current. Guessing downwards
-        // would understate a driver that is about to report 3.2, so keep the widest claim.
-        return (4, 5, SPOOF_VERSION, SPOOF_GLSL);
+        // The first query can arrive before the launcher has made a context current. Keep a
+        // conservative ES 3.0-compatible claim until `eglMakeCurrent` invalidates the pending
+        // probe and a later call can measure the real driver; never overstate an unseen GPU.
+        static WAITING_ONCE: AtomicBool = AtomicBool::new(false);
+        if !WAITING_ONCE.swap(true, Ordering::Relaxed) {
+            log("[GLCompat] GLES capability probe is not ready; temporarily claiming GL 3.3 / GLSL 3.30 until a context is current");
+        }
+        return (3, 3, FALLBACK_VERSION, FALLBACK_GLSL);
     }
     let claim = match (caps.es_major, caps.es_minor) {
         (major, minor) if (major, minor) >= (3, 2) => {
@@ -908,17 +915,30 @@ fn sys_egl_get_proc(name: &str) -> Option<*const c_void> {
 /// real device driver means a bug report or a log line identifies the GPU that actually
 /// renders, instead of pointing at the layer.
 fn renderer_identity() -> (&'static CStr, &'static CStr) {
-    static IDENTITY: OnceLock<(&'static CStr, &'static CStr)> = OnceLock::new();
-    *IDENTITY.get_or_init(|| {
-        // Name the ES version the driver underneath actually reports. Hardcoding 3.2 hid
-        // the difference between a driver that can back a GL 4.5 claim and one that
-        // cannot, which is the first thing a bug report has to show.
-        let caps = gles3::caps();
-        let (major, minor) = if caps.valid { (caps.es_major, caps.es_minor) } else { (3, 2) };
-        let text = format!("OpenGL ES {major}.{minor} RustGL\0");
-        let leaked: &'static str = Box::leak(text.into_boxed_str());
-        (c"WhalterMC", CStr::from_bytes_with_nul(leaked.as_bytes()).unwrap())
-    })
+    static IDENTITIES: Mutex<Vec<(u32, &'static CStr)>> = Mutex::new(Vec::new());
+    let vendor = CStr::from_bytes_with_nul(b"WhalterMC\0").unwrap();
+    let caps = gles3::caps();
+    if !caps.valid {
+        // Do not freeze a guessed 3.2 identity if a loader asks before a context exists.
+        // The next current-context query will report the measured ES tier instead.
+        return (
+            vendor,
+            CStr::from_bytes_with_nul(b"OpenGL ES unknown RustGL\0").unwrap(),
+        );
+    }
+
+    let generation = gles3::generation();
+    let mut identities = IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, renderer)) = identities.iter().find(|(seen, _)| *seen == generation) {
+        return (vendor, *renderer);
+    }
+    // Keep one stable C string per context generation: callers may retain the pointer returned
+    // by glGetString(GL_RENDERER), and a replacement context can have a different ES tier.
+    let text = format!("OpenGL ES {}.{} RustGL\0", caps.es_major, caps.es_minor);
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    let renderer = CStr::from_bytes_with_nul(leaked.as_bytes()).unwrap();
+    identities.push((generation, renderer));
+    (vendor, renderer)
 }
 
 static SPOOF_EXTENSIONS: &[u8] = b"\0"; // empty; use glGetStringi when needed
@@ -1074,17 +1094,23 @@ unsafe fn collect_driver_extensions(out: &mut Vec<Vec<u8>>) -> usize {
 /// Holds the most recently built list so pointers handed to callers stay valid for as long
 /// as GL promises (until the next `glGetStringi`).
 static MERGED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-/// Set once the driver has reported at least one extension. Until then the query may have
-/// happened before a context existed, so the list is rebuilt instead of cached.
+/// Generation of the EGL context that produced `MERGED`.
+static MERGED_GENERATION: AtomicU32 = AtomicU32::new(u32::MAX);
+/// True when the current context reported at least one extension. Until then the query may
+/// have happened before a context existed, so the list is rebuilt instead of cached.
 static DRIVER_LISTED: AtomicBool = AtomicBool::new(false);
 
 /// Every extension name this layer reports, NUL-terminated: the driver's own list first,
 /// then our aliases, without duplicates. `glGetStringi` and `GL_NUM_EXTENSIONS` must agree
 /// on this list — serving the two from different sources makes an iterator stop early.
 fn merged_extensions() -> Vec<Vec<u8>> {
+    let generation = gles3::generation();
     {
         let cached = MERGED.lock().unwrap_or_else(|e| e.into_inner());
-        if DRIVER_LISTED.load(Ordering::Relaxed) && !cached.is_empty() {
+        if DRIVER_LISTED.load(Ordering::Relaxed)
+            && MERGED_GENERATION.load(Ordering::Acquire) == generation
+            && !cached.is_empty()
+        {
             return cached.clone();
         }
     }
@@ -1092,9 +1118,7 @@ fn merged_extensions() -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     // SAFETY: only reachable from a GL entry point, so a context is current.
     let driver_count = unsafe { collect_driver_extensions(&mut out) };
-    if driver_count > 0 {
-        DRIVER_LISTED.store(true, Ordering::Relaxed);
-    }
+    DRIVER_LISTED.store(driver_count > 0, Ordering::Relaxed);
     for name in compat_extensions() {
         // The table stores each name NUL-terminated; push_extension adds its own.
         let name = name.strip_suffix(&[0u8]).unwrap_or(name);
@@ -1117,6 +1141,7 @@ fn merged_extensions() -> Vec<Vec<u8>> {
     }
 
     *MERGED.lock().unwrap_or_else(|e| e.into_inner()) = out.clone();
+    MERGED_GENERATION.store(generation, Ordering::Release);
     out
 }
 
@@ -1126,18 +1151,35 @@ fn merged_extensions() -> Vec<Vec<u8>> {
 /// `glGetStringi`. So this reports the compatibility aliases only; `glGetStringi` plus
 /// `GL_NUM_EXTENSIONS` remain the authoritative, driver-inclusive list.
 fn merged_extension_string() -> &'static [u8] {
-    static STR: OnceLock<Vec<u8>> = OnceLock::new();
-    STR.get_or_init(|| {
-        let mut s = Vec::new();
-        for e in compat_extensions() {
-            if !s.is_empty() {
-                s.push(b' ');
-            }
-            s.extend_from_slice(e.strip_suffix(&[0u8]).unwrap_or(e));
+    static STRINGS: Mutex<Vec<(u32, &'static [u8])>> = Mutex::new(Vec::new());
+    let caps = gles3::caps();
+    if !caps.valid {
+        // A query before eglMakeCurrent must not permanently cache the empty capability set.
+        return SPOOF_EXTENSIONS;
+    }
+    let generation = gles3::generation();
+    {
+        let strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, value)) = strings.iter().find(|(seen, _)| *seen == generation) {
+            return *value;
         }
-        s.push(0);
-        s
-    })
+    }
+
+    let mut s = Vec::new();
+    for e in gles3::supported_aliases(caps) {
+        if !s.is_empty() {
+            s.push(b' ');
+        }
+        s.extend_from_slice(e.strip_suffix(&[0u8]).unwrap_or(e));
+    }
+    s.push(0);
+    let value: &'static [u8] = Box::leak(s.into_boxed_slice());
+    let mut strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = strings.iter().find(|(seen, _)| *seen == generation) {
+        return *existing;
+    }
+    strings.push((generation, value));
+    value
 }
 
 #[no_mangle]
@@ -1148,7 +1190,9 @@ pub unsafe extern "C" fn glGetStringi(name: u32, index: u32) -> *const u8 {
         // that iterates `count` entries never hits an early null.
         // Never return an address into the temporary clone from merged_extensions():
         // LWJGL reads it after this function returns, when that clone has been freed.
-        if !DRIVER_LISTED.load(Ordering::Relaxed) {
+        if !DRIVER_LISTED.load(Ordering::Relaxed)
+            || MERGED_GENERATION.load(Ordering::Acquire) != gles3::generation()
+        {
             let _ = merged_extensions();
         }
         let exts = MERGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3376,6 +3420,7 @@ pub unsafe extern "C" fn eglMakeCurrent(
             let r = f(dpy, draw, read, ctx);
             if r != 0 && previous != ctx {
                 clear_driver_cache();
+                gles3::invalidate();
             }
             return r;
         }
@@ -4429,7 +4474,7 @@ mod tests {
     fn claimed_gl_version_follows_the_driver_underneath() {
         let caps = crate::gles3::caps();
         let expected: (i32, i32, &str, &str) = if !caps.valid {
-            (4, 5, "4.5 (Core Profile) RustGL", "4.50")
+            (3, 3, "3.3 (Core Profile) RustGL", "3.30")
         } else {
             match (caps.es_major, caps.es_minor) {
                 (major, minor) if (major, minor) >= (3, 2) => {

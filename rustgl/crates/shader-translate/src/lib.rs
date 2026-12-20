@@ -2,7 +2,8 @@
 //!
 //! Goal: never hard-fail on common vanilla/mod shaders. Prefer best-effort rewrite so
 //! the driver reports a real compile error instead of an empty shader (which freezes
-//! loading screens). Geometry/tessellation/compute still rejected.
+//! loading screens). Geometry/tessellation are unsupported; compute is lowered only for
+//! GLES 3.1+ contexts.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -498,10 +499,11 @@ fn strip_mojang_directives(src: &str) -> String {
 ///
 /// GLSL has no string-literal syntax, so the quotes are an illegal character. Sodium's chunk
 /// shader guards its vertex-compression path with `#error "Vertex compression must be
-/// enabled"` inside the `#else` of the `#ifdef` that is actually taken, and Mali's compiler
-/// lexes the whole file before discarding skipped branches: it reports
-/// `Unknown character '"'`, the shader fails, and Sodium aborts the frame. Dropping the
-/// quotes keeps the directive and its message intact for a compiler that does evaluate it.
+/// enabled"` inside an inactive `#else` branch. This sanitization targets the reported Mali
+/// lexer failure on that shape: some drivers may lex skipped branches before discarding them.
+/// The workaround is covered by a fixture, but has not been reproduced on physical Mali here.
+/// Dropping the quotes keeps the directive and its message intact for a compiler that does
+/// evaluate it.
 fn sanitize_error_directive(line: &str) -> Cow<'_, str> {
     let trimmed = line.trim_start();
     // `#errorXYZ` is a different token, not this directive.
@@ -1677,7 +1679,7 @@ fn rewrite_line_body(
     s
 }
 
-/// Best-effort translate. Only fails hard on geometry/tess/compute.
+/// Best-effort translate. Geometry/tessellation are unsupported; compute requires GLES 3.1+.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureBufferSupport { None, Core32, Ext31, Oes31 }
 

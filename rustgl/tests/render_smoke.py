@@ -106,7 +106,7 @@ for match in re.finditer(r'const (\w+): &str = r(#?)"(.*?)"\2;', fixtures, re.S)
     shader = compile_src(text, stage, name)
     delete_shader(shader)
     print(f'PASS: GLES compile {name}', flush=True)
-assert fixture_count == 24, f'Expected all 24 shader fixtures, found {fixture_count}'
+assert fixture_count == 25, f'Expected all 25 shader fixtures, found {fixture_count}'
 shader = compile_src('#version 330\nvoid main(){ EmitVertex(); }', 0x8B31,
                      'unsupported stage must fail instead of becoming a blank shader', False)
 delete_shader(shader)

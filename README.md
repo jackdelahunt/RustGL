@@ -35,11 +35,12 @@ enable their real code path instead of a fallback. Modern Iris and Sodium packs
 (GLSL 330, `texelFetch`, MRT) are untouched by that translation and take the
 path they always did.
 
-Geometry, tessellation, compute, image load/store and SSBOs have no ES 3.x
-equivalent and are still rejected with a logged reason rather than rendering
-black. Twenty shader fixtures - six of them the pack dialects above - compile on
-a real GLES driver in CI on every push. What is **not** verified is a pack
-running end to end on a phone; see the closing section of
+Geometry and tessellation remain unsupported. Basic compute shaders are translated to
+ESSL 310/320 only when the measured driver is GLES 3.1/3.2; GLES 3.0 rejects them, and
+image-load/store/SSBO paths are advertised only when the driver backs them. Twenty-five
+shader fixtures - including the Mali inactive-`#error` lexer case and six pack dialects -
+compile on Mesa GLES in CI on every push. What is **not** verified is a pack running end to
+end on a phone; see the closing section of
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md#what-is-not-claimed).
 
 ## The universal APK

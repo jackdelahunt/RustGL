@@ -72,9 +72,29 @@ From 0.3.0-gurkha.10 the claim follows the driver:
 | OpenGL ES 3.0 | GL 3.3 / GLSL 3.30 |
 | older | GL 2.1 / GLSL 1.20 |
 
-The advertised extension list was already gated the same way - `GL_ARB_compute_shader`,
-`GL_ARB_shader_image_load_store` and `GL_ARB_multi_draw_indirect` only appear when the
-driver has the ES feature behind them - so the claim and the extension list now agree.
+That version mismatch is a concrete compatibility defect and a plausible explanation for a
+Mali-vs-PowerVR difference, not a confirmed root cause for every report. No affected-device
+`GL_VERSION` or shader compiler log is available here; Mali families and driver builds vary,
+so a failing device still needs its startup capability line and compile/link errors to diagnose.
+
+The extension list is measured from the current context. An early query made before
+`eglMakeCurrent` no longer freezes an empty capability probe: the bridge retries after a
+context switch, and extension aliases are rebuilt for that context. Until the real probe is
+available it uses a conservative GL 3.3 / GLSL 3.30 claim rather than telling an unseen GPU
+that it can do 4.5 compute/image paths.
+
+The ES 3.0 tier also has instanced draws, uniform buffer objects and mapped-buffer ranges in
+core. Those aliases are now exposed at ES 3.0 instead of being incorrectly hidden until ES
+3.1 (or incorrectly inferred from an unrelated VAO extension). Explicit uniform locations
+are no longer advertised unless the driver reports the required extension, and a non-null
+GLES `glTextureBarrier` stub no longer counts as support. These capability checks matter for
+older Mali parts whose driver reports ES 3.0 or 3.1.
+
+The GLSL translator also strips quotes from `#error` messages in inactive preprocessor
+branches. This guards the reported Mali lexer failure mode in Sodium's vertex-compression
+guard; it has not been reproduced on physical Mali hardware in this work. A regression
+fixture verifies the rewrite and compiles the shape in the Mesa GLES smoke suite, but that is
+not a substitute for testing on the affected GPU.
 
 **What to send if it still fails.** The renderer logs this once, at startup:
 
@@ -211,11 +231,12 @@ Zalith truncates values at the second `=`. If you use the v1 entry on Minecraft
   1.7.10-1.12.2 (GLSL 120, `gl_FragData` MRT, `texture2DLod`) have their
   fixed-function builtins translated onto attributes and uniforms this renderer
   feeds from the arrays and matrix stacks it tracks; Iris and Sodium packs
-  (GLSL 330) are passed through untouched. Packs that need geometry,
-  tessellation, compute, image load/store or SSBOs are rejected with a logged
-  reason - ES 3.x has no equivalent, so they cannot work here. No pack has been
-  run end to end on a device: what CI proves is that twenty shader dialects,
-  six of them pack dialects, compile on a real GLES driver.
+  (GLSL 330) are passed through untouched. Geometry and tessellation stages are
+  unsupported. Basic compute shaders are translated only on a measured ES 3.1/3.2
+  context; ES 3.0 rejects them, and image-load/store/SSBO aliases are gated by driver
+  support. This is not full desktop GL 4.x parity. No pack has been run end to end on
+  a device: CI compiles 25 fixtures on Mesa GLES, including six pack dialects and the
+  Mali inactive-`#error` compiler quirk.
 
 ## Minecraft 26.x
 

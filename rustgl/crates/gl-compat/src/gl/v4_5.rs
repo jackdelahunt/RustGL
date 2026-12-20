@@ -134,13 +134,32 @@ pub(crate) fn clip_control_value(pname: u32) -> Option<i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn glTextureBarrier() {
-    if let Some(call) = f::<unsafe extern "C" fn()>("glTextureBarrier") {
-        call();
-    } else if let Some(call) = f::<unsafe extern "C" fn()>("glTextureBarrierNV") {
-        call();
-    } else if let Some(call) = f::<unsafe extern "C" fn(u32)>("glMemoryBarrier") {
-        call(0x00000008 | 0x00000400);
+    let caps = crate::gles3::caps();
+    let is_es = caps.version_string.trim_start().starts_with("OpenGL ES");
+    let desktop_core = !is_es
+        && renderer_core::parse_es_version(&caps.version_string)
+            .is_some_and(|version| version >= (4, 5));
+
+    // A non-null desktop core pointer can be an unsupported stub on GLES. Dispatch the core
+    // spelling only when its extension was measured or desktop GL 4.5 guarantees it.
+    if caps.has(b"GL_ARB_texture_barrier") || desktop_core {
+        if let Some(call) = f::<unsafe extern "C" fn()>("glTextureBarrier") {
+            call();
+            return;
+        }
     }
+
+    // The NV extension has a distinct entry point and its own capability bit.
+    if caps.has(b"GL_NV_texture_barrier") {
+        if let Some(call) = f::<unsafe extern "C" fn()>("glTextureBarrierNV") {
+            call();
+            return;
+        }
+    }
+
+    // A generic memory barrier is not equivalent to the texture-feedback ordering this call
+    // promises. Do not silently turn it into a weaker operation.
+    crate::errors().set(INVALID_OPERATION);
 }
 
 #[no_mangle]
