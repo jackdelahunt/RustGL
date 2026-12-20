@@ -1,4 +1,4 @@
-"""Contract tests for the universal RustGL plugin APK.
+"""Contract tests for the bitness-specific RustGL plugin APKs.
 
 These run with plain Python 3 (no Android SDK, no Rust toolchain): they check
 the committed manifest, the v2 renderer config and the packaging helpers that
@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -47,6 +48,15 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(root.get("package"), "np.com.gurkha.rustgl.plugin")
         self.assertTrue(root.get(ANDROID + "versionCode").isdigit())
         self.assertRegex(root.get(ANDROID + "versionName"), r"^\d+\.\d+\.\d+")
+
+    def test_abi_groups_are_exactly_32_bit_and_64_bit(self):
+        groups = package_apk.ABI_GROUPS
+        self.assertEqual(set(groups), {"32bit", "64bit"})
+        self.assertEqual(set(groups["32bit"]), {"armeabi-v7a", "x86"})
+        self.assertEqual(set(groups["64bit"]), {"arm64-v8a", "x86_64"})
+        self.assertEqual(set(groups["32bit"]) | set(groups["64bit"]), set(ABIS))
+        self.assertTrue(all(package_apk.ABIS[abi][0] == 1 for abi in groups["32bit"]))
+        self.assertTrue(all(package_apk.ABIS[abi][0] == 2 for abi in groups["64bit"]))
 
     def test_sdk_range_matches_the_launcher(self):
         uses_sdk = ET.parse(MANIFEST).getroot().find("uses-sdk")
@@ -165,7 +175,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(package_apk.LIBRARY_NAME, "librustgl.so")
         self.assertNotIn("librustgl.so".replace("rustgl", "rust_gl"),
                          [package_apk.LIBRARY_NAME])
-        doc = (ROOT / "docs" / "UNIVERSAL_APK.md").read_text(encoding="utf-8")
+        doc = (ROOT / "docs" / "ANDROID_APKS.md").read_text(encoding="utf-8")
         self.assertIn("librustgl.so", doc,
                       "the shipped library name is documented, or nobody will know it changed")
 
@@ -279,6 +289,78 @@ class PackagingTests(unittest.TestCase):
                          'say \\"hi\\" &amp; &lt;b&gt;')
         self.assertEqual(package_apk.escape_resource_text("it's"), "it\\'s")
 
+    def test_apk_staging_contains_only_the_selected_bitness_group(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            native = tmp / "native"
+            libraries = {}
+            for abi, (elf_class, machine) in package_apk.ABIS.items():
+                (native / abi).mkdir(parents=True)
+                library = native / abi / "librust_gl.so"
+                self.make_elf(library, elf_class, machine)
+                libraries[abi] = {"path": str(library), "sha256": "0" * 64, "size": 64}
+
+            for group, abis in package_apk.ABI_GROUPS.items():
+                build_info = {
+                    "versionName": "0.0.0-test",
+                    "abiGroup": group,
+                    "abis": list(abis),
+                    "libraries": {abi: libraries[abi] for abi in abis},
+                }
+                staging = tmp / group
+                package_apk.prepare_assets(staging, build_info, "{}", abis)
+                actual = {path.parent.name for path in (staging / "lib").glob("*/*.so")}
+                self.assertEqual(actual, set(abis), group)
+
+    def test_previous_universal_or_split_apks_cannot_leak_into_release_output(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw)
+            stale_names = (
+                "rustgl-universal-0.3.0-gurkha.16.apk",
+                "rustgl-32bit-0.3.0-gurkha.16.apk",
+                "rustgl-64bit-0.3.0-gurkha.16.apk",
+            )
+            for name in stale_names:
+                apk = output / name
+                apk.write_bytes(b"stale")
+                apk.with_suffix(apk.suffix + ".idsig").write_bytes(b"stale idsig")
+            unrelated = output / "third-party.apk"
+            unrelated.write_bytes(b"keep")
+
+            package_apk.clear_previous_apks(output)
+
+            self.assertEqual([path.name for path in output.iterdir()], [unrelated.name])
+
+    def test_verifier_accepts_only_the_exact_abi_group(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            with patch.object(verify_apk, "check_page_alignment"):
+                for group, abis in package_apk.ABI_GROUPS.items():
+                    apk = tmp / f"rustgl-{group}-0.0.0-test.apk"
+                    build_info = {
+                        "abiGroup": group,
+                        "abis": list(abis),
+                        "libraries": {abi: {} for abi in abis},
+                    }
+                    with zipfile.ZipFile(apk, "w") as archive:
+                        for entry in ("classes.dex", "AndroidManifest.xml", "resources.arsc",
+                                      "assets/README.txt"):
+                            archive.writestr(entry, b"test")
+                        archive.writestr("assets/build-info.json", json.dumps(build_info))
+                        for abi in abis:
+                            elf_class, machine = package_apk.ABIS[abi]
+                            library = bytearray(20)
+                            library[:6] = bytes([0x7F]) + b"ELF" + bytes([elf_class, 1])
+                            library[18:20] = machine.to_bytes(2, "little")
+                            archive.writestr(f"lib/{abi}/librustgl.so", library)
+                    self.assertEqual(verify_apk.check_layout(apk), abis)
+
+                apk32 = tmp / "rustgl-32bit-0.0.0-test.apk"
+                with zipfile.ZipFile(apk32, "a") as archive:
+                    archive.writestr("lib/arm64-v8a/librustgl.so", b"extra")
+                with self.assertRaisesRegex(SystemExit, "native entries"):
+                    verify_apk.check_layout(apk32)
+
     def test_local_import_config_is_written_for_java(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
@@ -289,7 +371,7 @@ class PackagingTests(unittest.TestCase):
                 library = native / abi / "librust_gl.so"
                 self.make_elf(library, elf_class, machine)
                 build_info["libraries"][abi] = {
-                    "path": library, "sha256": "0" * 64, "size": 64}
+                    "path": str(library), "sha256": "0" * 64, "size": 64}
             target = tmp / "local.zip"
             package_apk.write_local_import(target, build_info)
             with zipfile.ZipFile(target) as archive:

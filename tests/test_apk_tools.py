@@ -8,6 +8,7 @@ changes its format, these tests fail here instead of in a packaging job.
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -88,6 +89,7 @@ sdkVersion:'26'
 targetSdkVersion:'34'
 application-label:'RustGL (Gurkha build)'
 application-label-en:'RustGL (Gurkha build)'
+application-icon-160:'res/mipmap-mdpi-v4/ic_launcher.png'
 launchable-activity: name='np.com.gurkha.rustgl.plugin.MainActivity'  label='' icon=''
 native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'
 """
@@ -127,6 +129,29 @@ class XmlTreeTests(unittest.TestCase):
         for badging in (BADGING, new_aapt2):
             self.assertTrue("sdkVersion:'26'" in badging or "minSdkVersion:'26'" in badging,
                             "verify_apk accepts both spellings")
+
+    def test_native_code_badging_distinguishes_32_and_64_bit_apks(self):
+        badging32 = BADGING.replace(
+            "native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'",
+            "native-code: 'armeabi-v7a' 'x86'",
+        )
+        badging64 = BADGING.replace(
+            "native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'",
+            "native-code: 'arm64-v8a' 'x86_64'",
+        )
+        self.assertEqual(set(verify_apk.native_code_abis_from_badging(badging32)),
+                         {"armeabi-v7a", "x86"})
+        self.assertEqual(set(verify_apk.native_code_abis_from_badging(badging64)),
+                         {"arm64-v8a", "x86_64"})
+
+        apk = Path("rustgl-32bit-0.3.0-gurkha.1.apk")
+        with patch.object(verify_apk, "run", return_value=badging32):
+            verify_apk.check_badging(Path("aapt2"), apk, "0.3.0-gurkha.1",
+                                     ("armeabi-v7a", "x86"))
+        with patch.object(verify_apk, "run", return_value=badging32):
+            with self.assertRaisesRegex(SystemExit, "advertises native ABIs"):
+                verify_apk.check_badging(Path("aapt2"), apk, "0.3.0-gurkha.1",
+                                         ("arm64-v8a", "x86_64"))
 
     def test_badging_strings_that_the_check_greps_for(self):
         needed = [

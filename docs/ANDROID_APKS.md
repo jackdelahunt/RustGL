@@ -1,9 +1,11 @@
-# RustGL universal renderer plugin APK
+# RustGL 32-bit and 64-bit renderer plugin APKs
 
-One installable APK (`rustgl-universal-<version>.apk`) carries `librustgl.so`
-for **arm64-v8a, armeabi-v7a, x86 and x86_64** and speaks every renderer-plugin
-contract in use, so the same file is picked up by the different launchers
-instead of only one of them.
+The release provides two installable APKs with the same package name and plugin
+contracts: `rustgl-32bit-<version>.apk` contains **armeabi-v7a + x86**;
+`rustgl-64bit-<version>.apk` contains **arm64-v8a + x86_64**. Choose according
+to the Android/launcher process bitness, not just CPU hardware. A 32-bit Android
+system or launcher on an arm64 phone must use the 32-bit APK; a 64-bit process
+should use the 64-bit APK.
 
 | Contract | Meta-data | Launchers that read it |
 |---|---|---|
@@ -30,9 +32,12 @@ inside the launcher: the activity only explains the plugin and holds no settings
 
 ## Install
 
-1. Download `rustgl-universal-<version>.apk` from
-   <https://github.com/kushaladhikari982648-lgtm/RustGL-for-Gurkha-launcher/releases/latest>
-   and check it against `SHA256SUMS` of the same release.
+1. Check the bitness of the Android/launcher process that will load the
+   renderer (not just whether the CPU is 64-bit). Install
+   `rustgl-32bit-<version>.apk` for a 32-bit process, or
+   `rustgl-64bit-<version>.apk` for a 64-bit process. They are in the same release:
+   <https://github.com/kushaladhikari982648-lgtm/RustGL/releases/latest>.
+   Verify the chosen APK against `SHA256SUMS` from that release.
 2. Allow installation from your browser or file manager if Android asks.
 3. Install it, then **fully close and reopen the launcher** (plugin lists are
    cached per process).
@@ -49,8 +54,9 @@ one loads the same `librustgl.so`; the v2 entry additionally lets you turn
 the launcher.
 
 Requirements: **Android 8.0 (API 26) or newer** and real **OpenGL ES 3**
-support. Android picks the ABI of the *launcher process*, not of the CPU: a
-32-bit launcher on a 64-bit phone uses the armeabi-v7a build.
+support. Use the APK matching the process that loads the renderer: a 32-bit
+system or launcher on a 64-bit phone needs the 32-bit APK and its
+`armeabi-v7a`/`x86` library.
 
 ## If it does not work on a Mali GPU
 
@@ -298,4 +304,9 @@ data - it only removes the renderer entry. Verify any download against
   `cd rustgl && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 build
   --release -p gl-compat`, then copy the libraries to
   `artifacts/rustgl/<abi>/` and run `python3 tools/package_apk.py --sdk
-  $ANDROID_HOME`, followed by `python3 tools/verify_apk.py` on the result.
+  $ANDROID_HOME`. Verify both outputs:
+
+  ```sh
+  python3 tools/verify_apk.py artifacts/release/rustgl-32bit-*.apk --sdk "$ANDROID_HOME"
+  python3 tools/verify_apk.py artifacts/release/rustgl-64bit-*.apk --sdk "$ANDROID_HOME"
+  ```

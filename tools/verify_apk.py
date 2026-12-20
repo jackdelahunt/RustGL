@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Verify a built RustGL universal plugin APK against the launcher contracts.
+"""Verify a bitness-specific RustGL plugin APK against launcher and ABI contracts.
 
 Checks, in order:
 
- 1. the zip layout (dex, manifest, resource table, one library per ABI, assets);
+ 1. the zip layout (dex, manifest, resource table, assets, and exactly one ABI
+    group: armeabi-v7a + x86 or arm64-v8a + x86_64);
  2. every packaged library is an ELF of the ABI it ships under;
  3. `apksigner verify` passes and `aapt2 dump badging` reports the expected
-    package, version, SDK range, label and launchable activity;
+    package, version, SDK range, label, launchable activity and native ABI list;
  4. the binary AndroidManifest.xml carries both plugin contracts:
       v2: `fclPlugin_V2` -> string resource with the renderer JSON
       v1: `fclPlugin` / `zalithRendererPlugin`, `renderer`, `des`, `pojavEnv`,
@@ -29,14 +30,7 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-from package_apk import LIBRARY_NAME  # noqa: E402
-
-ABIS = {
-    "arm64-v8a": (2, 183),
-    "armeabi-v7a": (1, 40),
-    "x86": (1, 3),
-    "x86_64": (2, 62),
-}
+from package_apk import ABI_GROUPS, ABIS, LIBRARY_NAME  # noqa: E402
 # v2 marker, then every v1 marker seen in the launchers that read this contract:
 # fclPlugin (FCL, Zalith/Gurkha, NuxLauncher...), zalithRendererPlugin (Zalith
 # forks), pgwRendererPlugin (Pojav Glow.Worm lineage), h2co3LauncherPlugin
@@ -153,18 +147,38 @@ def check_page_alignment(entry: str, blob: bytes) -> None:
             )
 
 
-def check_layout(apk: Path) -> None:
+def check_layout(apk: Path) -> tuple[str, ...]:
     with zipfile.ZipFile(apk) as archive:
         names = set(archive.namelist())
         for required in ["classes.dex", "AndroidManifest.xml", "resources.arsc",
                          "assets/build-info.json", "assets/README.txt"]:
             if required not in names:
                 raise SystemExit(f"{apk.name} is missing {required}")
-        for abi, (elf_class, machine) in ABIS.items():
+        build_info = json.loads(archive.read("assets/build-info.json"))
+        group = build_info.get("abiGroup")
+        if group not in ABI_GROUPS:
+            raise SystemExit(f"{apk.name} has unknown ABI group {group!r}")
+        expected_abis = ABI_GROUPS[group]
+        if not apk.name.startswith(f"rustgl-{group}-"):
+            raise SystemExit(f"{apk.name} is labeled for the wrong ABI group {group}")
+        packaged_abis = tuple(build_info.get("abis", ()))
+        if set(packaged_abis) != set(expected_abis) or len(packaged_abis) != len(expected_abis):
+            raise SystemExit(f"{apk.name} metadata lists ABIs {packaged_abis}, "
+                             f"expected {expected_abis} for {group}")
+        if set(build_info.get("libraries", {})) != set(expected_abis):
+            raise SystemExit(f"{apk.name} library metadata does not match {group}: "
+                             f"{list(build_info.get('libraries', {}))}")
+
+        expected_entries = {f"lib/{abi}/{LIBRARY_NAME}" for abi in expected_abis}
+        actual_entries = {name for name in names if name.startswith("lib/")}
+        if actual_entries != expected_entries:
+            raise SystemExit(f"{apk.name} has native entries {sorted(actual_entries)}, "
+                             f"expected exactly {sorted(expected_entries)}")
+
+        for abi in expected_abis:
+            elf_class, machine = ABIS[abi]
             # The library has to be there under the name launchers actually load.
             entry = f"lib/{abi}/{LIBRARY_NAME}"
-            if entry not in names:
-                raise SystemExit(f"{apk.name} is missing {entry}")
             blob = archive.read(entry)
             header = blob[:20]
             if header[:4] != b"\x7fELF":
@@ -175,11 +189,20 @@ def check_layout(apk: Path) -> None:
             if actual != machine:
                 raise SystemExit(f"{entry} is ELF machine {actual}, expected {machine} ({abi})")
             check_page_alignment(entry, blob)
-        print(f"layout OK: {len(names)} entries, four ABIs, "
+        print(f"layout OK: {len(names)} entries, {group} ABIs {expected_abis}, "
               f"{LIBRARY_NAME} in each, 16 KB page alignment, assets present")
+        return expected_abis
 
 
-def check_badging(aapt2: Path, apk: Path, expected_version: str) -> None:
+def native_code_abis_from_badging(badging: str) -> tuple[str, ...]:
+    line = next((line for line in badging.splitlines()
+                 if line.startswith("native-code:")), "")
+    return tuple(re.findall(r"'([^']+)'", line))
+
+
+def check_badging(
+    aapt2: Path, apk: Path, expected_version: str, expected_abis: tuple[str, ...]
+) -> None:
     badging = run(aapt2, "dump", "badging", apk)
     needed = [
         "package: name='np.com.gurkha.rustgl.plugin'",
@@ -196,9 +219,13 @@ def check_badging(aapt2: Path, apk: Path, expected_version: str) -> None:
         raise SystemExit(f"aapt2 badging does not report minSdkVersion 26\n{badging}")
     if "uses-permission:" in badging:
         raise SystemExit(f"The plugin must not request permissions:\n{badging}")
+    native_abis = native_code_abis_from_badging(badging)
+    if set(native_abis) != set(expected_abis) or len(native_abis) != len(expected_abis):
+        raise SystemExit(f"{apk.name} advertises native ABIs {native_abis}, "
+                         f"expected exactly {expected_abis}\n{badging}")
     if "application-icon-" not in badging:
         raise SystemExit(f"The plugin has no launcher icon:\n{badging}")
-    print("badging OK: package, version, SDK range, label, launchable activity")
+    print(f"badging OK: package, version, SDK range, label, activity, ABIs {expected_abis}")
 
 
 ATTRIBUTE = re.compile(r"A: (\S+)\(0x[0-9a-fA-F]+\)=(.*)")
@@ -375,7 +402,7 @@ def main() -> int:
     if not args.sdk:
         parser.error("Android SDK required (--sdk or $ANDROID_HOME)")
 
-    check_layout(args.apk)
+    expected_abis = check_layout(args.apk)
     aapt2 = tool(args.sdk, "aapt2")
     apksigner = tool(args.sdk, "apksigner")
 
@@ -384,7 +411,7 @@ def main() -> int:
         with zipfile.ZipFile(args.apk) as archive:
             info = json.loads(archive.read("assets/build-info.json"))
         expected = info["versionName"]
-    check_badging(aapt2, args.apk, expected)
+    check_badging(aapt2, args.apk, expected, expected_abis)
     meta = check_manifest(aapt2, args.apk)
     check_config(shipped_config(args.apk, aapt2), meta)
     check_signature(apksigner, args.apk)

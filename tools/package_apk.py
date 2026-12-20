@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the universal RustGL renderer plugin APK, plus the non-APK distributions.
+"""Build separate 32-bit and 64-bit RustGL renderer plugin APKs.
 
 Inputs (all produced by .github/workflows/android.yml):
 
@@ -7,15 +7,16 @@ Inputs (all produced by .github/workflows/android.yml):
 
 Outputs (written to --output, default artifacts/release):
 
-    rustgl-universal-<version>.apk   one APK, four ABIs, three plugin contracts
+    rustgl-32bit-<version>.apk       armeabi-v7a + x86
+    rustgl-64bit-<version>.apk       arm64-v8a + x86_64
     rustgl-gurkha-<abi>.zip          the bare library + build metadata, per ABI
     rustgl-local-import.zip          Zalith/Gurkha "local renderer plugin" import
     SHA256SUMS, build-info.json
 
-The APK is assembled without Gradle: aapt2 links the manifest and the string
-resources, javac + d8 build classes.dex from the single information Activity,
-the native libraries are zipped in, and zipalign + apksigner finish it. Every
-tool comes from the Android SDK passed with --sdk (or $ANDROID_HOME).
+Each APK is assembled without Gradle: aapt2 links the manifest and string
+resources, javac + d8 build classes.dex from the information Activity, only the
+matching-width native libraries are added, and zipalign + apksigner finish it.
+Every tool comes from the Android SDK passed with --sdk (or $ANDROID_HOME).
 
 Signing: set APK_KEYSTORE_BASE64 (+ APK_KEYSTORE_PASSWORD, APK_KEY_ALIAS) to
 sign with a persistent key. Without them an ephemeral key is generated for this
@@ -51,6 +52,10 @@ ABIS = {
     "armeabi-v7a": (1, 40),  # ELFCLASS32, EM_ARM
     "x86": (1, 3),           # ELFCLASS32, EM_386
     "x86_64": (2, 62),       # ELFCLASS64, EM_X86_64
+}
+ABI_GROUPS = {
+    "32bit": ("armeabi-v7a", "x86"),
+    "64bit": ("arm64-v8a", "x86_64"),
 }
 
 TITLES = {
@@ -229,7 +234,7 @@ def write_local_import(target: Path, build_info: dict) -> None:
         archive.writestr("config", (len(payload)).to_bytes(2, "big") + payload)
         for abi, info in build_info["libraries"].items():
             archive.write(info["path"], f"libs/{abi}/{LIBRARY_NAME}")
-        archive.writestr("README.txt", (DOCS / "UNIVERSAL_APK.md").read_text(encoding="utf-8"))
+        archive.writestr("README.txt", (DOCS / "ANDROID_APKS.md").read_text(encoding="utf-8"))
 
 
 def write_abi_zips(output: Path, build_info: dict) -> None:
@@ -246,20 +251,30 @@ def write_abi_zips(output: Path, build_info: dict) -> None:
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(info["path"], LIBRARY_NAME)
             archive.writestr("build.json", json.dumps(metadata, indent=2) + "\n")
-            archive.writestr("README.txt", (DOCS / "UNIVERSAL_APK.md").read_text(encoding="utf-8"))
+            archive.writestr("README.txt", (DOCS / "ANDROID_APKS.md").read_text(encoding="utf-8"))
             if (ROOT / "NOTICE").exists():
                 archive.write(ROOT / "NOTICE", "NOTICE")
 
 
-def prepare_assets(staging: Path, build_info: dict, config_json: str) -> None:
+def clear_previous_apks(output: Path) -> None:
+    """Prevent an older universal/split APK from leaking into a later release build."""
+    for pattern in ("rustgl-universal-*.apk", "rustgl-32bit-*.apk", "rustgl-64bit-*.apk"):
+        for apk in output.glob(pattern):
+            apk.unlink()
+            apk.with_suffix(apk.suffix + ".idsig").unlink(missing_ok=True)
+
+
+def prepare_assets(
+    staging: Path, build_info: dict, config_json: str, abis: tuple[str, ...]
+) -> None:
     assets = staging / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / BUILD_METADATA_NAME).write_text(json.dumps(build_info, indent=2) + "\n")
     (assets / "renderer-config.json").write_text(config_json + "\n")
-    (assets / "README.txt").write_text((DOCS / "UNIVERSAL_APK.md").read_text(encoding="utf-8"))
+    (assets / "README.txt").write_text((DOCS / "ANDROID_APKS.md").read_text(encoding="utf-8"))
     if (ROOT / "NOTICE").exists():
         shutil.copy2(ROOT / "NOTICE", assets / "NOTICE")
-    for abi in ABIS:
+    for abi in abis:
         (staging / "lib" / abi).mkdir(parents=True, exist_ok=True)
         shutil.copy2(build_info["libraries"][abi]["path"], staging / "lib" / abi / LIBRARY_NAME)
 
@@ -304,6 +319,60 @@ def check_alignment(zipalign: Path, apk: Path) -> None:
     raise SystemExit(f"zipalign -c failed for {apk}")
 
 
+def build_apk_variant(
+    *,
+    group: str,
+    abis: tuple[str, ...],
+    base_apk: Path,
+    produced_dex: Path,
+    build_info: dict,
+    config_json: str,
+    tmp: Path,
+    output: Path,
+    store: Path,
+    password: str,
+    alias: str,
+    aapt2: Path,
+    zipalign: Path,
+    apksigner: Path,
+) -> Path:
+    variant_info = {
+        **build_info,
+        "abiGroup": group,
+        "abis": list(abis),
+        "libraries": {abi: build_info["libraries"][abi] for abi in abis},
+    }
+    staging = tmp / f"staging-{group}"
+    prepare_assets(staging, variant_info, config_json, abis)
+
+    unsigned = tmp / f"unsigned-{group}.apk"
+    shutil.copy2(base_apk, unsigned)
+    # Add the common dex and only this APK's native ABI group and metadata.
+    with zipfile.ZipFile(unsigned, "a") as archive:
+        archive.write(produced_dex, "classes.dex", zipfile.ZIP_STORED)
+        for path in sorted((staging / "lib").rglob("*.so")):
+            archive.write(path, path.relative_to(staging), zipfile.ZIP_DEFLATED)
+        for path in sorted((staging / "assets").rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(staging), zipfile.ZIP_DEFLATED)
+
+    aligned = tmp / f"aligned-{group}.apk"
+    align(zipalign, unsigned, aligned)
+    environment = dict(os.environ, APK_SIGNING_PASSWORD=password)
+    apk = output / f"rustgl-{group}-{build_info['versionName']}.apk"
+    run(apksigner, "sign", "--ks", store, "--ks-key-alias", alias,
+        "--ks-pass", "env:APK_SIGNING_PASSWORD", "--key-pass", "env:APK_SIGNING_PASSWORD",
+        "--out", apk, aligned, env=environment)
+    run(apksigner, "verify", "--verbose", "--print-certs", apk)
+    check_alignment(zipalign, apk)
+    idsig = apk.with_suffix(apk.suffix + ".idsig")
+    if idsig.exists():
+        idsig.unlink()
+    run(aapt2, "dump", "badging", apk)
+    print(f"Built {apk} for {', '.join(abis)}")
+    return apk
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -333,6 +402,7 @@ def main() -> int:
         "versionCode": version_code,
         "versionName": version_name,
         "renderedFrom": "android-plugin/AndroidManifest.xml",
+        "abiGroups": {group: list(abis) for group, abis in ABI_GROUPS.items()},
         "libraries": {abi: {"sha256": info["sha256"], "size": info["size"], "path": str(info["path"])}
                       for abi, info in libraries.items()},
         "source": source,
@@ -340,6 +410,7 @@ def main() -> int:
     }
 
     args.output.mkdir(parents=True, exist_ok=True)
+    clear_previous_apks(args.output)
     jar = android_jar(args.sdk)
     aapt2 = tool(args.sdk, "aapt2")
     zipalign = tool(args.sdk, "zipalign")
@@ -359,8 +430,8 @@ def main() -> int:
         compiled = tmp / "compiled-resources.zip"
         run(aapt2, "compile", "--dir", res, "-o", compiled)
 
-        unsigned = tmp / "unsigned.apk"
-        run(aapt2, "link", "-I", jar, "--manifest", MANIFEST, "-o", unsigned,
+        base_apk = tmp / "manifest-resources.apk"
+        run(aapt2, "link", "-I", jar, "--manifest", MANIFEST, "-o", base_apk,
             "--min-sdk-version", "26", "--target-sdk-version", "34",
             "--auto-add-overlay", compiled)
 
@@ -376,42 +447,31 @@ def main() -> int:
         if not produced_dex.is_file():
             raise SystemExit("d8 did not produce classes.dex")
 
-        staging = tmp / "staging"
-        prepare_assets(staging, build_info, config_json)
-
-        # Assemble: manifest/resources from aapt2, then the dex and the libraries.
-        with zipfile.ZipFile(unsigned, "a") as archive:
-            archive.write(produced_dex, "classes.dex", zipfile.ZIP_STORED)
-            for path in sorted((staging / "lib").rglob("*.so")):
-                archive.write(path, path.relative_to(staging), zipfile.ZIP_DEFLATED)
-            for path in sorted((staging / "assets").rglob("*")):
-                if path.is_file():
-                    archive.write(path, path.relative_to(staging), zipfile.ZIP_DEFLATED)
-
-        aligned = tmp / "aligned.apk"
-        align(zipalign, unsigned, aligned)
-
         store, password, alias, ephemeral = keystore(tmp)
-        environment = dict(os.environ, APK_SIGNING_PASSWORD=password)
-        apk = args.output / f"rustgl-universal-{version_name}.apk"
-        run(apksigner, "sign", "--ks", store, "--ks-key-alias", alias,
-            "--ks-pass", "env:APK_SIGNING_PASSWORD", "--key-pass", "env:APK_SIGNING_PASSWORD",
-            "--out", apk, aligned, env=environment)
-        run(apksigner, "verify", "--verbose", "--print-certs", apk)
-        check_alignment(zipalign, apk)
-        # apksigner leaves <apk>.idsig next to the output: that file is only used
-        # for incremental (streamed) installs over adb, never for a normal one.
-        idsig = apk.with_suffix(apk.suffix + ".idsig")
-        if idsig.exists():
-            idsig.unlink()
-        run(aapt2, "dump", "badging", apk)
-
+        build_info["signedWithPersistentKey"] = not ephemeral
+        built_apks = []
+        for group, abis in ABI_GROUPS.items():
+            built_apks.append(build_apk_variant(
+                group=group,
+                abis=abis,
+                base_apk=base_apk,
+                produced_dex=produced_dex,
+                build_info=build_info,
+                config_json=config_json,
+                tmp=tmp,
+                output=args.output,
+                store=store,
+                password=password,
+                alias=alias,
+                aapt2=aapt2,
+                zipalign=zipalign,
+                apksigner=apksigner,
+            ))
         if ephemeral:
-            print("::warning title=Ephemeral signing key::This APK was signed with a "
+            print("::warning title=Ephemeral signing key::These APKs were signed with a "
                   "key generated for this build only; a later build needs the plugin "
                   "uninstalled before it can be installed over this one.")
 
-    build_info["signedWithPersistentKey"] = not ephemeral
     write_abi_zips(args.output, build_info)
     write_local_import(args.output / "rustgl-local-import.zip", build_info)
 
@@ -419,7 +479,7 @@ def main() -> int:
     (args.output / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files))
     (args.output / BUILD_METADATA_NAME).write_text(json.dumps(build_info, indent=2) + "\n")
-    print(f"Built {apk}")
+    print("Built " + ", ".join(str(apk) for apk in built_apks))
     return 0
 
 

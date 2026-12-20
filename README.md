@@ -3,8 +3,8 @@
 <p align="center"><img src="docs/icon.png" alt="RustGL plugin icon" width="128"></p>
 
 The **RustGL** renderer - a desktop-OpenGL-to-OpenGL-ES compatibility layer
-written in Rust - and the packager that turns it into a **universal renderer
-plugin APK** for Minecraft: Java Edition launchers on Android.
+written in Rust - and the packager that turns it into **32-bit and 64-bit
+renderer plugin APKs** for Minecraft: Java Edition launchers on Android.
 
 ![RustGL screenshot (original desktop demo)](res/screenshot.png)
 
@@ -17,7 +17,7 @@ plugin APK** for Minecraft: Java Edition launchers on Android.
 | `tools/` | `package_apk.py` (aapt2 + javac + d8 + zipalign + apksigner, no Gradle), `verify_apk.py` (post-build contract checks), `collect_native.py`, `check_sync.py`. |
 | `tests/` | Contract tests for the manifest, the v2 config and the packaging helpers - plain Python, no SDK. |
 | `src/`, `res/` | The original desktop RustGL demo (SDL2 + OpenGL) this repository started as. Kept for reference; it is not part of the Android plugin. |
-| `docs/UNIVERSAL_APK.md` | Install, per-launcher notes, environment variables, limitations, the Minecraft 26.x situation (Vulkan renderer, the SDL3 switch), signing and rebuild instructions. |
+| `docs/ANDROID_APKS.md` | Install, per-launcher notes, environment variables, limitations, the Minecraft 26.x situation (Vulkan renderer, the SDL3 switch), signing and rebuild instructions. |
 | `docs/POJAV_EGL_LWJGL.md` | Why LWJGL throws "There is no OpenGL context management API available" on Pojav and how it is fixed: what LWJGL dlopens, what Pojav sets and strips, the EGL sequence and the value each call must return, how to force EGL explicitly, and the debug flags. |
 | `docs/MC26_SHADERS.md` | Minecraft 26.3 core shaders on GLES: what 26.3 changed, why its OIT output array fails (`S0015`, `fragment shader output cannot have an array of arrays`), how this layer rewrites it into constant-indexed scalar outputs, why vertex stages are left alone, and how to dump the shader that fails on your device. |
 | `docs/SDL3_LAUNCHERS.md` | What a launcher must provide for Minecraft 26.3+ now that the game uses SDL3 instead of GLFW: the SDL3 library, the `SDL_EGL_LIBRARY` hint that routes it to this renderer, what this layer normalises, and the state of SDL3 support in the launchers this APK targets. |
@@ -43,12 +43,14 @@ compile on Mesa GLES in CI on every push. What is **not** verified is a pack run
 end on a phone; see the closing section of
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md#what-is-not-claimed).
 
-## The universal APK
+## Plugin APKs
 
-`rustgl-universal-<version>.apk` ships `librustgl.so` for **arm64-v8a,
-armeabi-v7a, x86 and x86_64** in one package and declares the plugin contracts
-used by the Pojav-family launchers, so the same file can be installed and
-selected as a renderer in:
+The release ships two installable plugin APKs: `rustgl-32bit-<version>.apk`
+(armeabi-v7a + x86) and `rustgl-64bit-<version>.apk` (arm64-v8a + x86_64).
+Each declares the plugin contracts used by the Pojav-family launchers. Choose
+the APK matching the Android/launcher process bitness, not just the CPU: a
+32-bit Android system or launcher on an arm64 phone needs the 32-bit APK. Both
+versions can be selected as a renderer in:
 
 * **Zalith Launcher 2** and its forks (TurboCraft, Cubiq, Hyper Launcher v3 …)
 * **Zalith Launcher 1 / Gurkha Launcher** and their forks
@@ -70,18 +72,20 @@ them: `fclPlugin_V2` (v2 JSON config), `fclPlugin`, `zalithRendererPlugin`,
 `opengles3`, the value those launchers already recognise for an OpenGL ES 3
 renderer.
 
-**Download:** <https://github.com/kushaladhikari982648-lgtm/RustGL-for-Gurkha-launcher/releases/latest>
-- install `rustgl-universal-<version>.apk` (2.3 MB, four ABIs in one file),
+**Download:** <https://github.com/kushaladhikari982648-lgtm/RustGL/releases/latest>
+- install `rustgl-32bit-<version>.apk` on 32-bit Android, or
+  `rustgl-64bit-<version>.apk` on 64-bit Android,
 - or `rustgl-local-import.zip` for launchers that import renderer folders,
 - or `rustgl-gurkha-<abi>.zip` for a bare `librustgl.so`.
 
-Install, selection and honest limitations: **[docs/UNIVERSAL_APK.md](docs/UNIVERSAL_APK.md)**.
+Install, selection and honest limitations: **[docs/ANDROID_APKS.md](docs/ANDROID_APKS.md)**.
 
 ## Build it yourself
 
 GitHub Actions does all of it (`.github/workflows/android.yml`): host renderer
-tests against Mesa software GLES, a `cargo-ndk` build for four ABIs, the APK,
-its contract verification, and - on a `v*` tag - the release with checksums.
+tests against Mesa software GLES, a `cargo-ndk` build for four ABIs, two APKs
+split by bitness, ABI/contract verification, and an Android 9 emulator install
+smoke test for both variants; a `v*` tag publishes the APKs with checksums.
 
 Locally, with Rust, the Android NDK and the Android SDK:
 

@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  RustGL universal renderer plugin for Minecraft: Java Edition launchers on Android.
+  RustGL renderer plugin for Minecraft: Java Edition launchers on Android.
 
-  One APK, four ABIs (arm64-v8a, armeabi-v7a, x86, x86_64), three plugin contracts:
+  Two APK variants group 32-bit (armeabi-v7a, x86) and 64-bit
+  (arm64-v8a, x86_64) ABIs. Both declare the same three plugin contracts:
 
     * RendererPlugin v2 (`fclPlugin_V2` -> @string/config, the JSON in
       android-plugin/renderer-config.json) - Zalith Launcher 2 (upstream
@@ -30,8 +31,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="np.com.gurkha.rustgl.plugin"
-    android:versionCode="16"
-    android:versionName="0.3.0-gurkha.16">
+    android:versionCode="17"
+    android:versionName="0.3.0-gurkha.17">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 

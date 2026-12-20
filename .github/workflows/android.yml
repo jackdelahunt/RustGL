@@ -1,4 +1,4 @@
-name: RustGL universal plugin APK
+name: RustGL 32-bit and 64-bit plugin APKs
 
 on:
   push:
@@ -123,8 +123,8 @@ jobs:
           path: artifacts/rustgl/
           if-no-files-found: error
 
-  UniversalApk:
-    name: Package the universal plugin APK
+  PluginApks:
+    name: Package the 32-bit and 64-bit plugin APKs
     runs-on: ubuntu-22.04
     needs: [RustGLChecks, RendererLibraries]
     steps:
@@ -137,7 +137,8 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             'platform-tools' 'build-tools;35.0.0' 'platforms;android-35' > /dev/null
-      - name: Build and verify the APK
+      - name: Build and verify the 32-bit and 64-bit APKs
+        id: package
         env:
           APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
           APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
@@ -159,10 +160,14 @@ jobs:
           PY
             python3 tools/package_apk.py --sdk "$ANDROID_HOME" \
               --metadata "$RUNNER_TEMP/native-metadata.json" --output artifacts/release
-            python3 tools/verify_apk.py artifacts/release/*.apk --sdk "$ANDROID_HOME"
+            for apk in artifacts/release/rustgl-{32bit,64bit}-*.apk; do
+              test -f "$apk"
+              python3 tools/verify_apk.py "$apk" --sdk "$ANDROID_HOME"
+            done
+            test "$(find artifacts/release -maxdepth 1 -type f -name '*.apk' | wc -l)" -eq 2
           } 2>&1 | tee "$RUNNER_TEMP/package.log"
       - name: Report the packaging failure
-        if: failure()
+        if: steps.package.outcome == 'failure'
         run: |
           python3 - "$RUNNER_TEMP/package.log" <<'PY'
           import pathlib, sys
@@ -180,26 +185,56 @@ jobs:
           print("::error title=RustGL plugin packaging failed::" + esc[:3000])
           PY
       - name: Upload the packaging log when it fails
-        if: failure()
+        if: steps.package.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: rustgl-packaging-log
           path: ${{ runner.temp }}/package.log
           if-no-files-found: warn
+      - name: Smoke-install both APKs on Android 9
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 28
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          script: |
+            set -euo pipefail
+            package=np.com.gurkha.rustgl.plugin
+            for apk in artifacts/release/rustgl-32bit-*.apk artifacts/release/rustgl-64bit-*.apk; do
+              case "$apk" in
+                artifacts/release/rustgl-32bit-*.apk) abi=x86 ;;
+                artifacts/release/rustgl-64bit-*.apk) abi=x86_64 ;;
+                *) echo "Unexpected APK: $apk" >&2; exit 1 ;;
+              esac
+              test -f "$apk"
+              adb uninstall "$package" >/dev/null 2>&1 || true
+              adb install --abi "$abi" "$apk"
+              package_info=$(adb shell dumpsys package "$package")
+              printf '%s\n' "$package_info"
+              grep -F "primaryCpuAbi=$abi" <<< "$package_info"
+              activity_result=$(adb shell am start -W -n "$package/.MainActivity" 2>&1)
+              printf '%s\n' "$activity_result"
+              grep -F 'Status: ok' <<< "$activity_result"
+              adb uninstall "$package"
+            done
       - name: Show the packaged artifacts
         run: |
           ls -l artifacts/release
           cat artifacts/release/SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
-          name: rustgl-universal-plugin
+          name: rustgl-plugin-apks
           path: artifacts/release/
           if-no-files-found: error
 
   Release:
     name: Publish the release
     runs-on: ubuntu-22.04
-    needs: [UniversalApk]
+    needs: [PluginApks]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -209,7 +244,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: rustgl-universal-plugin
+          name: rustgl-plugin-apks
           path: artifacts/release
       - name: Create the release
         run: |
@@ -225,14 +260,15 @@ jobs:
           the launcher and Minecraft data are untouched."
           fi
           {
-            echo "Universal RustGL renderer plugin APK for Android launchers."
+            echo "RustGL renderer plugin APKs for Android launchers."
             echo
-            echo "One APK (arm64-v8a, armeabi-v7a, x86, x86_64) with both the"
-            echo "RendererPlugin v2 contract (Zalith Launcher 2, FCL) and the v1"
-            echo "contract (Zalith/Gurkha, FCL legacy path, Pojav-family forks)."
+            echo "Choose the 32-bit APK for armeabi-v7a/x86 Android, or the 64-bit APK"
+            echo "for arm64-v8a/x86_64 Android. Each APK contains both the RendererPlugin"
+            echo "v2 contract (Zalith Launcher 2, FCL) and the v1 contract (Zalith/Gurkha,"
+            echo "FCL legacy path, Pojav-family forks)."
             echo
             echo "Install, select and limitation notes are in README.txt inside"
-            echo "every artifact and at docs/UNIVERSAL_APK.md in the repository."
+            echo "every artifact and at docs/ANDROID_APKS.md in the repository."
             echo
             echo "Experimental: not validated on every launcher, GPU or Minecraft"
             echo "version. Test a clean instance and keep your previous renderer."
@@ -261,6 +297,6 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" artifacts/release/* --clobber
           else
-            gh release create "$TAG" --title "RustGL universal plugin $TAG" \
+            gh release create "$TAG" --title "RustGL plugin $TAG" \
               --target "$GITHUB_SHA" --notes-file "$NOTES" artifacts/release/*
           fi
