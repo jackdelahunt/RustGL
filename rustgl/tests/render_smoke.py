@@ -180,6 +180,8 @@ pixel_store(0x0CF4, 1)  # GL_UNPACK_SKIP_PIXELS
 pixel_store(0x0CF5, 1)  # GL_UNPACK_ALIGNMENT
 no_error('set custom pixel-store state')
 bgr_skipped = (C.c_ubyte * 15)(*([0] * 12 + [0, 0, 255]))
+# GL_RGBA8 storage requires a matching RGBA external format on GLES; conversion must
+# expand this three-byte BGR pixel with opaque alpha instead of uploading it as GL_RGB.
 tex_image_2d(0x0DE1, 0, 0x8058, 1, 1, 0, 0x80E0, 0x1401, bgr_skipped)
 no_error('BGR glTexImage2D call')
 for pname, expected in ((0x0CF2, 3), (0x0CF3, 1), (0x0CF4, 1), (0x0CF5, 1)):
@@ -203,6 +205,8 @@ probe_pixel = (C.c_ubyte * 4)()
 read_pixels(0, 0, 1, 1, 0x1908, 0x1401, probe_pixel)
 no_error('read BGR texture FBO')
 print(f'[BGR_UPLOAD_DEBUG] fbo_pixel={list(probe_pixel)}', flush=True)
+assert all(abs(a-b) <= 2 for a, b in zip(probe_pixel, (255, 0, 0, 255))), \
+    f'BGR upload texture contents: {list(probe_pixel)} != [255, 0, 0, 255]'
 bind_framebuffer(0x8D40, 0)
 gl('glDeleteFramebuffers', None, I, P)(1, C.byref(probe_fbo))
 enable(0x0DE1)

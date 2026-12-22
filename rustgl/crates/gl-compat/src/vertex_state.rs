@@ -1176,7 +1176,8 @@ pub unsafe extern "C" fn glTextureSubImage2D(
         errors().set(GL_INVALID_OPERATION);
         return;
     };
-    let upload = match super::prepare_pixel_upload(w, h, format, ty, pixels) {
+    let output_format = super::bound_texture_pixel_upload_format(target, level, format);
+    let upload = match super::prepare_pixel_upload(w, h, format, ty, output_format, pixels) {
         Some(upload) => upload,
         None => return,
     };
@@ -1211,7 +1212,8 @@ pub unsafe extern "C" fn glTextureSubImage3D(
         errors().set(GL_INVALID_OPERATION);
         return;
     };
-    let upload = match super::prepare_pixel_upload_3d(w, h, d, format, ty, pixels) {
+    let output_format = super::bound_texture_pixel_upload_format(target, level, format);
+    let upload = match super::prepare_pixel_upload_3d(w, h, d, format, ty, output_format, pixels) {
         Some(upload) => upload,
         None => return,
     };

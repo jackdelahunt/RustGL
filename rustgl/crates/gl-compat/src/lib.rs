@@ -2034,20 +2034,38 @@ struct PixelUploadLayout {
 fn pixel_upload_layout(
     width: i32,
     height: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
 ) -> Option<PixelUploadLayout> {
-    pixel_upload_layout_dims(width, height, 1, bytes_per_pixel, state, false)
+    pixel_upload_layout_dims(
+        width,
+        height,
+        1,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        false,
+    )
 }
 
 fn pixel_upload_layout_3d(
     width: i32,
     height: i32,
     depth: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
 ) -> Option<PixelUploadLayout> {
-    pixel_upload_layout_dims(width, height, depth, bytes_per_pixel, state, true)
+    pixel_upload_layout_dims(
+        width,
+        height,
+        depth,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        true,
+    )
 }
 
 fn pbo_map_range(pixels: *const c_void, source_span: usize) -> Option<(isize, isize)> {
@@ -2063,11 +2081,17 @@ fn pixel_upload_layout_dims(
     width: i32,
     height: i32,
     depth: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
     uses_images: bool,
 ) -> Option<PixelUploadLayout> {
-    if width <= 0 || height <= 0 || depth <= 0 || bytes_per_pixel == 0 {
+    if width <= 0
+        || height <= 0
+        || depth <= 0
+        || source_bytes_per_pixel == 0
+        || output_bytes_per_pixel == 0
+    {
         return None;
     }
     let width = usize::try_from(width).ok()?;
@@ -2094,17 +2118,17 @@ fn pixel_upload_layout_dims(
     if !matches!(alignment, 1 | 2 | 4 | 8) {
         return None;
     }
-    let row_bytes = row_pixels.checked_mul(bytes_per_pixel)?;
+    let row_bytes = row_pixels.checked_mul(source_bytes_per_pixel)?;
     let row_stride = row_bytes.checked_add(alignment - 1)? & !(alignment - 1);
     let image_stride = row_stride.checked_mul(image_rows)?;
     let first_pixel = skip_images
         .checked_mul(image_stride)?
         .checked_add(skip_rows.checked_mul(row_stride)?)?
-        .checked_add(skip_pixels.checked_mul(bytes_per_pixel)?)?;
-    let upload_row_bytes = width.checked_mul(bytes_per_pixel)?;
+        .checked_add(skip_pixels.checked_mul(source_bytes_per_pixel)?)?;
+    let source_upload_row_bytes = width.checked_mul(source_bytes_per_pixel)?;
     let image_span = (height - 1)
         .checked_mul(row_stride)?
-        .checked_add(upload_row_bytes)?;
+        .checked_add(source_upload_row_bytes)?;
     let source_span = first_pixel
         .checked_add((depth - 1).checked_mul(image_stride)?)?
         .checked_add(image_span)?;
@@ -2112,7 +2136,8 @@ fn pixel_upload_layout_dims(
     // bytes are always repacked tightly. Passing the caller's row length/skips through with
     // a converted pointer makes GLES apply those offsets a second time (and can read past
     // the compact buffer). dispatch_pixel_upload temporarily installs tight unpack state.
-    let output_size = depth.checked_mul(height)?.checked_mul(upload_row_bytes)?;
+    let output_row_bytes = width.checked_mul(output_bytes_per_pixel)?;
+    let output_size = depth.checked_mul(height)?.checked_mul(output_row_bytes)?;
     Some(PixelUploadLayout {
         row_stride,
         image_stride,
@@ -2127,10 +2152,20 @@ fn swizzle_pixel_upload_bytes(
     source: &[u8],
     width: i32,
     height: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
 ) -> Option<Vec<u8>> {
-    swizzle_pixel_upload_bytes_dims(source, width, height, 1, bytes_per_pixel, state, false)
+    swizzle_pixel_upload_bytes_dims(
+        source,
+        width,
+        height,
+        1,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        false,
+    )
 }
 
 /// Swizzles 3D BGR(A) pixels into tight rows/slices after applying the source unpack layout.
@@ -2139,10 +2174,20 @@ fn swizzle_pixel_upload_bytes_3d(
     width: i32,
     height: i32,
     depth: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
 ) -> Option<Vec<u8>> {
-    swizzle_pixel_upload_bytes_dims(source, width, height, depth, bytes_per_pixel, state, true)
+    swizzle_pixel_upload_bytes_dims(
+        source,
+        width,
+        height,
+        depth,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        true,
+    )
 }
 
 fn swizzle_pixel_upload(
@@ -2150,14 +2195,30 @@ fn swizzle_pixel_upload(
     width: i32,
     height: i32,
     depth: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
     uses_images: bool,
 ) -> Option<Vec<u8>> {
     if uses_images {
-        swizzle_pixel_upload_bytes_3d(source, width, height, depth, bytes_per_pixel, state)
+        swizzle_pixel_upload_bytes_3d(
+            source,
+            width,
+            height,
+            depth,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
     } else {
-        swizzle_pixel_upload_bytes(source, width, height, bytes_per_pixel, state)
+        swizzle_pixel_upload_bytes(
+            source,
+            width,
+            height,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
     }
 }
 
@@ -2166,7 +2227,8 @@ fn swizzle_pixel_upload_bytes_dims(
     width: i32,
     height: i32,
     depth: i32,
-    bytes_per_pixel: usize,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
     state: PixelUnpackState,
     uses_images: bool,
 ) -> Option<Vec<u8>> {
@@ -2174,7 +2236,8 @@ fn swizzle_pixel_upload_bytes_dims(
         width,
         height,
         depth,
-        bytes_per_pixel,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
         state,
         uses_images,
     )?;
@@ -2184,7 +2247,7 @@ fn swizzle_pixel_upload_bytes_dims(
     let width = usize::try_from(width).ok()?;
     let height = usize::try_from(height).ok()?;
     let depth = usize::try_from(depth).ok()?;
-    let row_bytes = width.checked_mul(bytes_per_pixel)?;
+    let output_row_bytes = width.checked_mul(output_bytes_per_pixel)?;
     let mut output = Vec::new();
     output.try_reserve_exact(layout.output_size).ok()?;
     output.resize(layout.output_size, 0);
@@ -2199,15 +2262,35 @@ fn swizzle_pixel_upload_bytes_dims(
             let output_row = image
                 .checked_mul(height)?
                 .checked_add(row)?
-                .checked_mul(row_bytes)?;
+                .checked_mul(output_row_bytes)?;
             for column in 0..width {
-                let from = source_row.checked_add(column.checked_mul(bytes_per_pixel)?)?;
-                let to = output_row.checked_add(column.checked_mul(bytes_per_pixel)?)?;
-                output[to] = source[from + 2];
-                output[to + 1] = source[from + 1];
-                output[to + 2] = source[from];
-                if bytes_per_pixel == 4 {
-                    output[to + 3] = source[from + 3];
+                let from = source_row.checked_add(column.checked_mul(source_bytes_per_pixel)?)?;
+                let to = output_row.checked_add(column.checked_mul(output_bytes_per_pixel)?)?;
+                let red = source[from + 2];
+                let green = source[from + 1];
+                let blue = source[from];
+                match output_bytes_per_pixel {
+                    1 => output[to] = red,
+                    2 => {
+                        output[to] = red;
+                        output[to + 1] = green;
+                    }
+                    3 => {
+                        output[to] = red;
+                        output[to + 1] = green;
+                        output[to + 2] = blue;
+                    }
+                    4 => {
+                        output[to] = red;
+                        output[to + 1] = green;
+                        output[to + 2] = blue;
+                        output[to + 3] = if source_bytes_per_pixel == 4 {
+                            source[from + 3]
+                        } else {
+                            u8::MAX
+                        };
+                    }
+                    _ => return None,
                 }
             }
         }
@@ -2227,14 +2310,71 @@ pub(crate) struct PixelUpload {
 }
 
 /// Prepares a 2D BGR(A) upload.
+fn pixel_upload_format_for_internal(internal_format: u32, fallback: u32) -> u32 {
+    let format = format_translate::es_canonical_pair(internal_format)
+        .map(|(format, _)| format)
+        .unwrap_or_else(|| match internal_format {
+            format_translate::GL_RED
+            | format_translate::GL_RG
+            | format_translate::GL_RGB
+            | format_translate::GL_RGBA => internal_format,
+            _ => fallback,
+        });
+    if matches!(
+        format,
+        format_translate::GL_RED
+            | format_translate::GL_RG
+            | format_translate::GL_RGB
+            | format_translate::GL_RGBA
+    ) {
+        format
+    } else {
+        fallback
+    }
+}
+
+/// Finds a bound texture level's base format for converted BGR(A) subimage data.
+/// The source format can differ from the storage format, but GLES requires the converted
+/// external format to match the texture's channel family.
+pub(crate) unsafe fn bound_texture_pixel_upload_format(
+    target: u32,
+    level: i32,
+    input_format: u32,
+) -> u32 {
+    let fallback = format_translate::map_external_format(input_format);
+    if !matches!(input_format, format_translate::GL_BGR | format_translate::GL_BGRA) {
+        return fallback;
+    }
+    let Some(get) = driver_fn_cached::<unsafe extern "C" fn(u32, i32, u32, *mut i32)>(
+        "glGetTexLevelParameteriv",
+    ) else {
+        return fallback;
+    };
+    // DSA binds cube-map objects by GL_TEXTURE_CUBE_MAP, while level queries address one
+    // face explicitly. All faces share the same internal format, so querying +X is enough.
+    let query_target = if target == 0x8513 /* GL_TEXTURE_CUBE_MAP */ {
+        0x8515 /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */
+    } else {
+        target
+    };
+    let mut internal = 0i32;
+    get(query_target, level, 0x1003 /* GL_TEXTURE_INTERNAL_FORMAT */, &mut internal);
+    if internal > 0 {
+        pixel_upload_format_for_internal(internal as u32, fallback)
+    } else {
+        fallback
+    }
+}
+
 pub(crate) unsafe fn prepare_pixel_upload(
     width: i32,
     height: i32,
     format: u32,
     ty: u32,
+    output_format: u32,
     pixels: *const c_void,
 ) -> Option<PixelUpload> {
-    prepare_pixel_upload_dims(width, height, 1, false, format, ty, pixels)
+    prepare_pixel_upload_dims(width, height, 1, false, format, ty, output_format, pixels)
 }
 
 /// Prepares a 3D BGR(A) upload, including `GL_UNPACK_IMAGE_HEIGHT` and `SKIP_IMAGES`.
@@ -2244,9 +2384,10 @@ pub(crate) unsafe fn prepare_pixel_upload_3d(
     depth: i32,
     format: u32,
     ty: u32,
+    output_format: u32,
     pixels: *const c_void,
 ) -> Option<PixelUpload> {
-    prepare_pixel_upload_dims(width, height, depth, true, format, ty, pixels)
+    prepare_pixel_upload_dims(width, height, depth, true, format, ty, output_format, pixels)
 }
 
 /// PBO pointers are byte offsets, never host pointers: map only the checked source span for
@@ -2258,6 +2399,7 @@ unsafe fn prepare_pixel_upload_dims(
     uses_images: bool,
     format: u32,
     ty: u32,
+    output_format: u32,
     pixels: *const c_void,
 ) -> Option<PixelUpload> {
     let state = pixel_unpack_state();
@@ -2278,7 +2420,7 @@ unsafe fn prepare_pixel_upload_dims(
         None
     };
 
-    let Some(bytes_per_pixel) = bytes_per_pixel else {
+    let Some(source_bytes_per_pixel) = bytes_per_pixel else {
         if matches!(format, format_translate::GL_BGR | format_translate::GL_BGRA)
             && has_data
             && width > 0
@@ -2299,10 +2441,33 @@ unsafe fn prepare_pixel_upload_dims(
     if !has_data || width <= 0 || height <= 0 || depth <= 0 {
         return Some(upload);
     }
+    let output_bytes_per_pixel = match output_format {
+        format_translate::GL_RED => 1,
+        format_translate::GL_RG => 2,
+        format_translate::GL_RGB => 3,
+        format_translate::GL_RGBA => 4,
+        _ => {
+            errors().set(GL_INVALID_ENUM);
+            return None;
+        }
+    };
     let layout = if uses_images {
-        pixel_upload_layout_3d(width, height, depth, bytes_per_pixel, state)
+        pixel_upload_layout_3d(
+            width,
+            height,
+            depth,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
     } else {
-        pixel_upload_layout(width, height, bytes_per_pixel, state)
+        pixel_upload_layout(
+            width,
+            height,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
     };
     let Some(layout) = layout else {
         errors().set(GL_INVALID_VALUE);
@@ -2334,7 +2499,8 @@ unsafe fn prepare_pixel_upload_dims(
             width,
             height,
             depth,
-            bytes_per_pixel,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
             state,
             uses_images,
         );
@@ -2353,7 +2519,8 @@ unsafe fn prepare_pixel_upload_dims(
             width,
             height,
             depth,
-            bytes_per_pixel,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
             state,
             uses_images,
         )
@@ -2363,11 +2530,7 @@ unsafe fn prepare_pixel_upload_dims(
         errors().set(GL_OUT_OF_MEMORY);
         return None;
     };
-    upload.format = if bytes_per_pixel == 4 {
-        format_translate::GL_RGBA
-    } else {
-        format_translate::GL_RGB
-    };
+    upload.format = output_format;
     upload.ty = format_translate::GL_UNSIGNED_BYTE;
     upload.source_pbo = state.pixel_unpack_buffer;
     upload.data = Some(data);
@@ -2695,7 +2858,11 @@ pub unsafe extern "C" fn glTexImage2D(
         trace_translation(&format!("texImage2D format {ifmt:#06x}/{f:#06x}/{ty:#06x} -> {ifmt2:#06x}/{f2:#06x}/{ty2:#06x}"));
         note_format_change("glTexImage2D", (ifmt as u32, f, ty), (ifmt2 as u32, f2, ty2));
     }
-    let upload = match prepare_pixel_upload(w, h, f2, ty2, d) {
+    let output_format = pixel_upload_format_for_internal(
+        ifmt2 as u32,
+        format_translate::map_external_format(f2),
+    );
+    let upload = match prepare_pixel_upload(w, h, f2, ty2, output_format, d) {
         Some(upload) => upload,
         None => return,
     };
@@ -2725,7 +2892,8 @@ pub unsafe extern "C" fn glTexImage2D(
 pub unsafe extern "C" fn glTexSubImage2D(
     t: u32, l: i32, x: i32, y: i32, w: i32, h: i32, f: u32, ty: u32, d: *const c_void,
 ) {
-    let upload = match prepare_pixel_upload(w, h, f, ty, d) {
+    let output_format = bound_texture_pixel_upload_format(t, l, f);
+    let upload = match prepare_pixel_upload(w, h, f, ty, output_format, d) {
         Some(upload) => upload,
         None => return,
     };
@@ -2773,7 +2941,19 @@ pub unsafe extern "C" fn glTexImage3D(
             (ifmt2 as u32, format2, ty2),
         );
     }
-    let upload = match prepare_pixel_upload_3d(width, height, depth, format2, ty2, pixels) {
+    let output_format = pixel_upload_format_for_internal(
+        ifmt2 as u32,
+        format_translate::map_external_format(format2),
+    );
+    let upload = match prepare_pixel_upload_3d(
+        width,
+        height,
+        depth,
+        format2,
+        ty2,
+        output_format,
+        pixels,
+    ) {
         Some(upload) => upload,
         None => return,
     };
@@ -2819,7 +2999,16 @@ pub unsafe extern "C" fn glTexSubImage3D(
     pixels: *const c_void,
 ) {
     trace_call("glTexSubImage3D");
-    let upload = match prepare_pixel_upload_3d(width, height, depth, format, ty, pixels) {
+    let output_format = bound_texture_pixel_upload_format(t, level, format);
+    let upload = match prepare_pixel_upload_3d(
+        width,
+        height,
+        depth,
+        format,
+        ty,
+        output_format,
+        pixels,
+    ) {
         Some(upload) => upload,
         None => return,
     };
@@ -6006,6 +6195,7 @@ mod tests {
             1,
             2,
             3,
+            3,
             PixelUnpackState::default(),
         )
         .expect("the aligned source covers both rows");
@@ -6017,8 +6207,48 @@ mod tests {
         let state = PixelUnpackState { alignment: 8, ..PixelUnpackState::default() };
         let source = [1, 2, 3, 4, 0xAA, 0xBB, 0xCC, 0xDD, 5, 6, 7, 8];
         let converted =
-            swizzle_pixel_upload_bytes(&source, 1, 2, 4, state).expect("valid padded rows");
+            swizzle_pixel_upload_bytes(&source, 1, 2, 4, 4, state).expect("valid padded rows");
         assert_eq!(converted, vec![3, 2, 1, 4, 7, 6, 5, 8]);
+    }
+
+    #[test]
+    fn bgr_upload_matches_texture_storage_channel_count() {
+        let state = PixelUnpackState::default();
+        let expanded = swizzle_pixel_upload_bytes(&[1, 2, 3], 1, 1, 3, 4, state)
+            .expect("RGB source can expand to RGBA storage");
+        assert_eq!(expanded, vec![3, 2, 1, 255]);
+        let expanded_layout = pixel_upload_layout(1, 1, 3, 4, state)
+            .expect("RGB source can be repacked as RGBA");
+        assert_eq!(expanded_layout.source_span, 3);
+        assert_eq!(expanded_layout.output_size, 4);
+
+        let reduced = swizzle_pixel_upload_bytes(&[1, 2, 3, 4], 1, 1, 4, 3, state)
+            .expect("RGBA source can be reduced to RGB storage");
+        assert_eq!(reduced, vec![3, 2, 1]);
+
+        assert_eq!(
+            pixel_upload_format_for_internal(0x8058 /* GL_RGBA8 */, format_translate::GL_RGB),
+            format_translate::GL_RGBA
+        );
+        assert_eq!(
+            pixel_upload_format_for_internal(0x8051 /* GL_RGB8 */, format_translate::GL_RGBA),
+            format_translate::GL_RGB
+        );
+        assert_eq!(
+            pixel_upload_format_for_internal(
+                format_translate::GL_RGBA,
+                format_translate::GL_RGB,
+            ),
+            format_translate::GL_RGBA,
+            "unsized internal RGBA must not be narrowed to the source BGR format"
+        );
+        assert_eq!(
+            pixel_upload_format_for_internal(
+                format_translate::GL_RGB,
+                format_translate::GL_RGBA,
+            ),
+            format_translate::GL_RGB
+        );
     }
 
     #[test]
@@ -6033,7 +6263,7 @@ mod tests {
         source[15..18].copy_from_slice(&[1, 2, 3]);
         source[27..30].copy_from_slice(&[4, 5, 6]);
         let converted =
-            swizzle_pixel_upload_bytes(&source, 1, 2, 3, state).expect("skip span is present");
+            swizzle_pixel_upload_bytes(&source, 1, 2, 3, 3, state).expect("skip span is present");
         assert_eq!(converted, vec![3, 2, 1, 6, 5, 4]);
     }
 
@@ -6046,7 +6276,7 @@ mod tests {
         };
         let source = [1, 2, 3, 4, 5, 6, 7, 8, 9];
         let converted =
-            swizzle_pixel_upload_bytes(&source, 2, 2, 3, state).expect("overlapping rows");
+            swizzle_pixel_upload_bytes(&source, 2, 2, 3, 3, state).expect("overlapping rows");
         assert_eq!(converted, vec![3, 2, 1, 6, 5, 4, 6, 5, 4, 9, 8, 7]);
     }
 
@@ -6061,7 +6291,7 @@ mod tests {
             alignment: 1,
             ..PixelUnpackState::default()
         };
-        let layout = pixel_upload_layout_3d(1, 2, 2, 3, state).expect("valid 3D layout");
+        let layout = pixel_upload_layout_3d(1, 2, 2, 3, 3, state).expect("valid 3D layout");
         assert_eq!(layout.first_pixel, 39);
         assert_eq!(layout.row_stride, 9);
         assert_eq!(layout.image_stride, 27);
@@ -6072,7 +6302,7 @@ mod tests {
         source[66..69].copy_from_slice(&[7, 8, 9]);
         source[75..78].copy_from_slice(&[10, 11, 12]);
         let converted =
-            swizzle_pixel_upload_bytes_3d(&source, 1, 2, 2, 3, state).expect("covered source span");
+            swizzle_pixel_upload_bytes_3d(&source, 1, 2, 2, 3, 3, state).expect("covered source span");
         assert_eq!(converted, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]);
     }
 
@@ -6093,7 +6323,7 @@ mod tests {
         };
         let source: Vec<u8> = (1..=18).collect();
         let converted =
-            swizzle_pixel_upload_bytes_3d(&source, 2, 2, 2, 3, state).expect("overlapping slices");
+            swizzle_pixel_upload_bytes_3d(&source, 2, 2, 2, 3, 3, state).expect("overlapping slices");
         assert_eq!(
             converted,
             vec![
