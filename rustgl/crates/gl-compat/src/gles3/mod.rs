@@ -8,7 +8,6 @@
 use crate::driver_fn_cached;
 use renderer_core::parse_es_version;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Extension name as a NUL-terminated byte string, so it can be compared directly against
@@ -255,75 +254,59 @@ pub fn probe() -> GlesCapabilities {
     caps
 }
 
-/// A valid capability snapshot belongs to the current EGL context generation. Keep the
-/// immutable snapshots leaked so callers can hold `&'static` references without a read lock;
-/// there are only a handful of contexts in a launcher process, and each snapshot is small.
+/// A valid capability snapshot belongs to one EGLContext handle. Keep the immutable snapshots
+/// leaked so callers can hold `&'static` references without a read lock; context destruction
+/// removes the cache row, and a reused EGL handle is probed again.
 #[derive(Clone, Copy)]
 struct CachedCapabilities {
-    generation: u32,
+    context: usize,
     snapshot: &'static GlesCapabilities,
 }
 
-static CAPS_CACHE: OnceLock<RwLock<Option<CachedCapabilities>>> = OnceLock::new();
+static CAPS_CACHE: OnceLock<RwLock<Vec<CachedCapabilities>>> = OnceLock::new();
 static EMPTY_CAPS: OnceLock<GlesCapabilities> = OnceLock::new();
-static GENERATION: AtomicU32 = AtomicU32::new(0);
 
-/// Cached result of [`probe`]. A failed probe is deliberately not cached: launchers can query
-/// GL before a context is current, and a later call must then probe the real device instead of
-/// permanently inheriting empty capabilities. Successful snapshots are refreshed whenever
-/// [`invalidate`] observes an EGL context switch.
+/// Cached result of [`probe`] per current EGL context. A failed probe is deliberately not
+/// cached: launchers can query GL before a context is current, and concurrent contexts must
+/// never borrow one another's limits or extensions.
 pub fn caps() -> &'static GlesCapabilities {
-    let cache = CAPS_CACHE.get_or_init(|| RwLock::new(None));
+    let cache = CAPS_CACHE.get_or_init(|| RwLock::new(Vec::new()));
     loop {
-        let generation = GENERATION.load(Ordering::Acquire);
+        let context = crate::current_gl_context_key();
         {
             let cached = cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(snapshot) = *cached {
-                if snapshot.generation == generation {
-                    return snapshot.snapshot;
-                }
-            }
-        }
-
-        let mut cached = cache.write().unwrap_or_else(|e| e.into_inner());
-        let generation = GENERATION.load(Ordering::Acquire);
-        if let Some(snapshot) = *cached {
-            if snapshot.generation == generation {
+            if let Some(snapshot) = cached.iter().find(|entry| entry.context == context) {
                 return snapshot.snapshot;
             }
         }
 
+        let mut cached = cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = cached.iter().find(|entry| entry.context == context) {
+            return snapshot.snapshot;
+        }
         let measured = probe();
         if !measured.valid {
-            // A context may have become current while the probe was running. Retry against
-            // that generation; otherwise leave the cache empty so the next call can retry.
-            if GENERATION.load(Ordering::Acquire) != generation {
-                continue;
-            }
+            // Leave the cache empty so a later call after eglMakeCurrent can probe the real API.
             return EMPTY_CAPS.get_or_init(GlesCapabilities::default);
         }
-        if GENERATION.load(Ordering::Acquire) != generation {
-            // The context changed during the query. Do not publish its limits/extensions as
-            // the current context's capabilities.
+        if crate::current_gl_context_key() != context {
+            // The current thread changed EGL contexts during probing; do not publish this result
+            // under either context's cache key.
             continue;
         }
-
         let snapshot: &'static GlesCapabilities = Box::leak(Box::new(measured));
-        *cached = Some(CachedCapabilities { generation, snapshot });
+        cached.push(CachedCapabilities { context, snapshot });
         return snapshot;
     }
 }
 
-/// Generation number for other caches derived from the current GL context.
-#[inline]
-pub(crate) fn generation() -> u32 {
-    GENERATION.load(Ordering::Acquire)
-}
-
-/// Invalidates the capability snapshot after an EGL context switch. The next [`caps`] call
-/// measures the newly-current driver/context.
-pub fn invalidate() {
-    GENERATION.fetch_add(1, Ordering::AcqRel);
+/// Drops one context's capabilities when that EGLContext is destroyed or its handle is reused.
+/// A normal context switch does not invalidate other contexts' snapshots: each cache entry is
+/// keyed by its own EGL handle, and a destroyed handle is explicitly removed here.
+pub(crate) fn invalidate_context(context: usize) {
+    if let Some(cache) = CAPS_CACHE.get() {
+        cache.write().unwrap_or_else(|e| e.into_inner()).retain(|entry| entry.context != context);
+    }
 }
 
 /// Compatibility aliases this layer may advertise, filtered by what the device can do.

@@ -165,7 +165,8 @@ struct Gpu {
     loc_aref: i32,
 }
 
-static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+/// Fixed-function GL objects (notably VAOs) are context-local; build and cache one per EGL context.
+static GPU: Mutex<Vec<(usize, Gpu)>> = Mutex::new(Vec::new());
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static DIAG: AtomicU64 = AtomicU64::new(0);
 static SUSPECT: AtomicU64 = AtomicU64::new(0);
@@ -323,12 +324,15 @@ pub unsafe fn try_draw_arrays(mode: u32, first: i32, count: i32) -> bool {
         return false;
     }
 
+    let context = crate::current_gl_context_key();
     let mut guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = build(be);
+    if !guard.iter().any(|(seen, _)| *seen == context) {
+        if let Some(gpu) = build(be) {
+            guard.push((context, gpu));
+        }
     }
-    let gpu = match guard.as_ref() {
-        Some(g) => g,
+    let gpu = match guard.iter().find(|(seen, _)| *seen == context) {
+        Some((_, gpu)) => gpu,
         None => return false,
     };
 
@@ -477,15 +481,23 @@ pub unsafe fn try_draw_arrays(mode: u32, first: i32, count: i32) -> bool {
 /// quads, so this is the common case on exactly the version range the weakest devices run.
 /// The buffer is uploaded once and read many times, hence `GL_STATIC_DRAW` and not the
 /// `GL_STREAM_DRAW` a per-draw upload would want.
-static QUAD_INDICES_16: Mutex<Option<(BufferId, usize)>> = Mutex::new(None);
-static QUAD_INDICES_32: Mutex<Option<(BufferId, usize)>> = Mutex::new(None);
+static QUAD_INDICES_16: Mutex<Vec<(usize, Option<(BufferId, usize)>)>> = Mutex::new(Vec::new());
+static QUAD_INDICES_32: Mutex<Vec<(usize, Option<(BufferId, usize)>)>> = Mutex::new(Vec::new());
 
 /// Returns the buffer, the index type and the index count for `quads` quads.
 unsafe fn quad_indices(be: &dyn Backend, quads: usize) -> Option<(BufferId, u32, i32)> {
+    let context = crate::current_gl_context_key();
     let need = quads * 6;
     if quads * 4 <= u16::MAX as usize {
-        let mut slot = QUAD_INDICES_16.lock().unwrap_or_else(|e| e.into_inner());
-        let (buf, have) = match *slot {
+        let mut entries = QUAD_INDICES_16.lock().unwrap_or_else(|e| e.into_inner());
+        let index = match entries.iter().position(|(seen, _)| *seen == context) {
+            Some(index) => index,
+            None => {
+                entries.push((context, None));
+                entries.len() - 1
+            }
+        };
+        let (buf, have) = match entries[index].1 {
             Some(cached) => cached,
             None => (be.create_buffer().ok()?, 0usize),
         };
@@ -499,12 +511,19 @@ unsafe fn quad_indices(be: &dyn Backend, quads: usize) -> Option<(BufferId, u32,
             let bytes = std::slice::from_raw_parts(idx.as_ptr() as *const u8, idx.len() * 2);
             be.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, Some(buf));
             be.buffer_data(GL_ELEMENT_ARRAY_BUFFER, bytes, GL_STATIC_DRAW).ok()?;
-            *slot = Some((buf, need));
+            entries[index].1 = Some((buf, need));
         }
         Some((buf, GL_UNSIGNED_SHORT, need as i32))
     } else {
-        let mut slot = QUAD_INDICES_32.lock().unwrap_or_else(|e| e.into_inner());
-        let (buf, have) = match *slot {
+        let mut entries = QUAD_INDICES_32.lock().unwrap_or_else(|e| e.into_inner());
+        let index = match entries.iter().position(|(seen, _)| *seen == context) {
+            Some(index) => index,
+            None => {
+                entries.push((context, None));
+                entries.len() - 1
+            }
+        };
+        let (buf, have) = match entries[index].1 {
             Some(cached) => cached,
             None => (be.create_buffer().ok()?, 0usize),
         };
@@ -518,7 +537,7 @@ unsafe fn quad_indices(be: &dyn Backend, quads: usize) -> Option<(BufferId, u32,
             let bytes = std::slice::from_raw_parts(idx.as_ptr() as *const u8, idx.len() * 4);
             be.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, Some(buf));
             be.buffer_data(GL_ELEMENT_ARRAY_BUFFER, bytes, GL_STATIC_DRAW).ok()?;
-            *slot = Some((buf, need));
+            entries[index].1 = Some((buf, need));
         }
         Some((buf, GL_UNSIGNED_INT, need as i32))
     }
@@ -583,23 +602,26 @@ impl LegacyLocations {
     }
 }
 
-static LEGACY_LOCS: Mutex<Option<HashMap<u32, LegacyLocations>>> = Mutex::new(None);
+static LEGACY_LOCS: Mutex<Option<HashMap<(usize, u32), LegacyLocations>>> = Mutex::new(None);
 
 /// Forgets the cached builtin locations of `program`. Called when it is relinked or deleted:
 /// a re-linked program does not keep its old locations.
 pub fn forget_legacy_locations(program: u32) {
     let mut guard = LEGACY_LOCS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
-        map.remove(&program);
+        map.retain(|(_, seen_program), _| *seen_program != program);
     }
 }
 
-/// Resolves the builtin locations of `program` once, then caches them.
+/// Resolves the builtin locations of `program` once, then caches them per share group: a program
+/// name is not globally unique, and programs can be shared by EGL contexts in the same group.
 fn legacy_locations(program: u32) -> Option<LegacyLocations> {
+    let group = crate::current_gl_share_group_key();
+    let key = (group, program);
     {
         let guard = LEGACY_LOCS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = guard.as_ref() {
-            if let Some(locs) = map.get(&program) {
+            if let Some(locs) = map.get(&key) {
                 return Some(*locs);
             }
         }
@@ -638,17 +660,18 @@ fn legacy_locations(program: u32) -> Option<LegacyLocations> {
         texture_matrix,
     };
     let mut guard = LEGACY_LOCS.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_insert_with(HashMap::new).insert(program, locs);
+    guard.get_or_insert_with(HashMap::new).insert(key, locs);
     Some(locs)
 }
 
-/// Buffers for the arrays the legacy-shader path uploads, created once.
-static LEGACY_BUFFERS: Mutex<Option<([BufferId; 4], BufferId)>> = Mutex::new(None);
+/// Buffers for the arrays the legacy-shader path uploads, created once per EGL context.
+static LEGACY_BUFFERS: Mutex<Vec<(usize, ([BufferId; 4], BufferId))>> = Mutex::new(Vec::new());
 
 fn legacy_buffers(be: &dyn Backend) -> Option<([BufferId; 4], BufferId)> {
+    let context = crate::current_gl_context_key();
     let mut guard = LEGACY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(buffers) = *guard {
-        return Some(buffers);
+    if let Some((_, buffers)) = guard.iter().find(|(seen, _)| *seen == context) {
+        return Some(*buffers);
     }
     let vbo = [
         be.create_buffer().ok()?,
@@ -657,8 +680,25 @@ fn legacy_buffers(be: &dyn Backend) -> Option<([BufferId; 4], BufferId)> {
         be.create_buffer().ok()?,
     ];
     let ebo = be.create_buffer().ok()?;
-    *guard = Some((vbo, ebo));
-    Some((vbo, ebo))
+    let buffers = (vbo, ebo);
+    guard.push((context, buffers));
+    Some(buffers)
+}
+
+/// Drops context-local VAO/program/buffer caches when a context is destroyed or its handle is
+/// reused. The GL objects themselves are reclaimed by EGL with their owning context.
+pub(crate) fn reset_context(context: usize) {
+    GPU.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    QUAD_INDICES_16.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    QUAD_INDICES_32.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    LEGACY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+}
+
+/// Legacy shader uniform/attribute locations refer to shareable program objects.
+pub(crate) fn reset_share_group(group: usize) {
+    if let Some(map) = LEGACY_LOCS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.retain(|(seen_group, _), _| *seen_group != group);
+    }
 }
 
 /// Draws the tracked fixed-function arrays with the game's own program.

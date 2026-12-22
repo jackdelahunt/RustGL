@@ -189,6 +189,77 @@ const GL_MAP_READ_BIT: u32 = 0x0001;
 const GL_UNSIGNED_SHORT: u32 = 0x1403;
 const GL_UNSIGNED_INT: u32 = 0x1405;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseVertexApi {
+    Desktop,
+    EsCore,
+    Extension,
+    Unsupported,
+}
+
+/// A non-null GLES proc address is not a feature test: some DDKs return callable stubs for
+/// desktop names they do not implement. Dispatch base-vertex draws only when the live context
+/// guarantees the core operation or advertises the EXT spelling.
+fn base_vertex_api(caps: &crate::gles3::GlesCapabilities) -> BaseVertexApi {
+    if !caps.valid {
+        return BaseVertexApi::Unsupported;
+    }
+    let is_es = caps.version_string.trim_start().starts_with("OpenGL ES");
+    if !is_es {
+        if caps.es_at_least(3, 2) || caps.has(b"GL_ARB_draw_elements_base_vertex\0") {
+            BaseVertexApi::Desktop
+        } else if caps.has(b"GL_EXT_draw_elements_base_vertex\0") {
+            BaseVertexApi::Extension
+        } else {
+            BaseVertexApi::Unsupported
+        }
+    } else if caps.es_at_least(3, 2) {
+        BaseVertexApi::EsCore
+    } else if caps.has(b"GL_EXT_draw_elements_base_vertex\0") {
+        BaseVertexApi::Extension
+    } else {
+        BaseVertexApi::Unsupported
+    }
+}
+
+/// The EXT multi-draw spelling is conditional on both extensions. ES 3.2's core
+/// base-vertex support does not add a core multi-draw command.
+fn multi_draw_base_vertex_api(caps: &crate::gles3::GlesCapabilities) -> BaseVertexApi {
+    if !caps.valid {
+        return BaseVertexApi::Unsupported;
+    }
+    let is_es = caps.version_string.trim_start().starts_with("OpenGL ES");
+    let base_api = base_vertex_api(caps);
+    if !is_es && base_api == BaseVertexApi::Desktop {
+        return BaseVertexApi::Desktop;
+    }
+    if caps.has(b"GL_EXT_draw_elements_base_vertex\0")
+        && caps.has(b"GL_EXT_multi_draw_arrays\0")
+    {
+        BaseVertexApi::Extension
+    } else {
+        BaseVertexApi::Unsupported
+    }
+}
+
+unsafe fn native_base_vertex_fn<T: Copy>(core: &'static str, ext: &'static str) -> Option<T> {
+    match base_vertex_api(crate::gles3::caps()) {
+        BaseVertexApi::Desktop | BaseVertexApi::EsCore => f(core),
+        BaseVertexApi::Extension => f(ext),
+        BaseVertexApi::Unsupported => None,
+    }
+}
+
+/// Multi-draw base-vertex has no GLES 3.0/3.1 core equivalent; use the EXT spelling only when
+/// its extension is advertised, otherwise let the caller emulate it with individual draws.
+pub(crate) unsafe fn native_multi_draw_base_vertex<T: Copy>() -> Option<T> {
+    match multi_draw_base_vertex_api(crate::gles3::caps()) {
+        BaseVertexApi::Desktop => f("glMultiDrawElementsBaseVertex"),
+        BaseVertexApi::Extension => f("glMultiDrawElementsBaseVertexEXT"),
+        BaseVertexApi::EsCore | BaseVertexApi::Unsupported => None,
+    }
+}
+
 fn index_size(ty: u32) -> Option<usize> {
     match ty {
         GL_UNSIGNED_BYTE => Some(1),
@@ -198,24 +269,127 @@ fn index_size(ty: u32) -> Option<usize> {
     }
 }
 
-/// Reusable element buffer for the CPU-side re-base below. One buffer, grown as needed:
-/// Minecraft draws indexed geometry every frame and creating a buffer per draw would churn
-/// the driver on slow GPUs.
-static SCRATCH_INDEX_BUFFER: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+/// Reusable element buffer for the CPU-side re-base below. The buffer name is share-group
+/// scoped, but its scratch contents are isolated per context so simultaneous draws never race.
+/// Minecraft draws indexed geometry every frame and creating a buffer per draw would churn the
+/// driver on slow GPUs.
+static SCRATCH_INDEX_BUFFERS: std::sync::Mutex<Vec<(usize, usize, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+/// Scratch names belonging to a context that ended while sibling contexts still keep the share
+/// group alive. Delete them lazily the next time a context in that group performs an emulated draw.
+static PENDING_SCRATCH_DELETES: std::sync::Mutex<Vec<(usize, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn cached_scratch_index_buffer(context: usize, group: usize) -> Option<u32> {
+    SCRATCH_INDEX_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(seen, seen_group, _)| *seen == context && *seen_group == group)
+        .map(|(_, _, buffer)| *buffer)
+}
+
+unsafe fn delete_pending_scratch_buffers(group: usize) {
+    let pending = {
+        let mut entries = PENDING_SCRATCH_DELETES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = Vec::new();
+        entries.retain(|(seen_group, buffer)| {
+            if *seen_group == group {
+                pending.push(*buffer);
+                false
+            } else {
+                true
+            }
+        });
+        pending
+    };
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(delete) = f::<unsafe extern "C" fn(i32, *const u32)>("glDeleteBuffers") {
+        delete(pending.len() as i32, pending.as_ptr());
+    } else {
+        PENDING_SCRATCH_DELETES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(pending.into_iter().map(|buffer| (group, buffer)));
+    }
+}
 
 unsafe fn scratch_index_buffer() -> Option<u32> {
-    let mut slot = SCRATCH_INDEX_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    if *slot != 0 {
-        return Some(*slot);
+    let context = crate::current_gl_context_key();
+    let group = crate::current_gl_share_group_key();
+    delete_pending_scratch_buffers(group);
+    if let Some(buffer) = cached_scratch_index_buffer(context, group) {
+        return Some(buffer);
     }
     let gen = f::<unsafe extern "C" fn(i32, *mut u32)>("glGenBuffers")?;
-    let mut buf = 0u32;
-    gen(1, &mut buf);
-    if buf == 0 {
+    let mut buffer = 0u32;
+    gen(1, &mut buffer);
+    if buffer == 0 {
         return None;
     }
-    *slot = buf;
-    Some(buf)
+    let mut buffers = SCRATCH_INDEX_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, existing)) = buffers
+        .iter()
+        .find(|(seen, seen_group, _)| *seen == context && *seen_group == group)
+    {
+        if let Some(delete) = f::<unsafe extern "C" fn(i32, *const u32)>("glDeleteBuffers") {
+            delete(1, &buffer);
+        }
+        return Some(*existing);
+    }
+    buffers.push((context, group, buffer));
+    Some(buffer)
+}
+
+/// Drops context-local scratch bookkeeping when an EGLContext is no longer current. Its GL
+/// object can be deleted in any remaining context from the same share group, so queue that work.
+pub(crate) fn reset_context(context: usize) {
+    let mut buffers = SCRATCH_INDEX_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut pending = PENDING_SCRATCH_DELETES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    buffers.retain(|(seen, group, buffer)| {
+        if *seen == context {
+            if *buffer != 0 {
+                pending.push((*group, *buffer));
+            }
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// A caller can delete a scratch name through GL; forget it in every context in this share
+/// group before a name is reused.
+pub(crate) fn forget_buffers(deleted: &[u32]) {
+    let group = crate::current_gl_share_group_key();
+    SCRATCH_INDEX_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, seen_group, buffer)| *seen_group != group || !deleted.contains(buffer));
+    PENDING_SCRATCH_DELETES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen_group, buffer)| *seen_group != group || !deleted.contains(buffer));
+}
+
+/// Clears any queued scratch names once the last EGL context in their share group is gone.
+pub(crate) fn reset_share_group(group: usize) {
+    SCRATCH_INDEX_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, seen_group, _)| *seen_group != group);
+    PENDING_SCRATCH_DELETES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen_group, _)| *seen_group != group);
 }
 
 /// Scratch CPU staging buffer for the re-base below, recycled across draws.
@@ -400,9 +574,9 @@ pub unsafe extern "C" fn glDrawElementsBaseVertex(
     if count <= 0 {
         return;
     }
-    if let Some(direct) = f::<unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)>(
-        "glDrawElementsBaseVertex",
-    ) {
+    if let Some(direct) = native_base_vertex_fn::<
+        unsafe extern "C" fn(u32, i32, u32, *const c_void, i32),
+    >("glDrawElementsBaseVertex", "glDrawElementsBaseVertexEXT") {
         return direct(mode, count, ty, indices, base_vertex);
     }
     if base_vertex == 0 {
@@ -426,8 +600,11 @@ pub unsafe extern "C" fn glDrawElementsInstancedBaseVertex(
     if count <= 0 || instance_count <= 0 {
         return;
     }
-    if let Some(direct) = f::<unsafe extern "C" fn(u32, i32, u32, *const c_void, i32, i32)>(
+    if let Some(direct) = native_base_vertex_fn::<
+        unsafe extern "C" fn(u32, i32, u32, *const c_void, i32, i32),
+    >(
         "glDrawElementsInstancedBaseVertex",
+        "glDrawElementsInstancedBaseVertexEXT",
     ) {
         return direct(mode, count, ty, indices, instance_count, base_vertex);
     }
@@ -457,9 +634,9 @@ pub unsafe extern "C" fn glDrawRangeElementsBaseVertex(
     if count <= 0 {
         return;
     }
-    if let Some(direct) = f::<unsafe extern "C" fn(u32, u32, u32, i32, u32, *const c_void, i32)>(
-        "glDrawRangeElementsBaseVertex",
-    ) {
+    if let Some(direct) = native_base_vertex_fn::<
+        unsafe extern "C" fn(u32, u32, u32, i32, u32, *const c_void, i32),
+    >("glDrawRangeElementsBaseVertex", "glDrawRangeElementsBaseVertexEXT") {
         return direct(mode, start, end, count, ty, indices, base_vertex);
     }
     glDrawElementsBaseVertex(mode, count, ty, indices, base_vertex);
@@ -1410,3 +1587,127 @@ crate::gl_passthrough!(
     glVertexAttrib3fv(index: u32, v: *const f32);
     glVertexAttrib4fv(index: u32, v: *const f32);
 );
+
+#[cfg(test)]
+mod base_vertex_tests {
+    use super::*;
+
+    fn caps(version: &str, es: (u32, u32)) -> crate::gles3::GlesCapabilities {
+        let mut caps = crate::gles3::GlesCapabilities::default();
+        caps.valid = true;
+        caps.version_string = version.to_string();
+        caps.es_major = es.0;
+        caps.es_minor = es.1;
+        caps
+    }
+
+    #[test]
+    fn base_vertex_dispatch_uses_capabilities_not_pointer_presence() {
+        let mut es30 = caps("OpenGL ES 3.0 PowerVR", (3, 0));
+        assert_eq!(base_vertex_api(&es30), BaseVertexApi::Unsupported);
+
+        es30.extensions
+            .insert(b"GL_EXT_draw_elements_base_vertex".to_vec());
+        assert_eq!(base_vertex_api(&es30), BaseVertexApi::Extension);
+
+        let es32 = caps("OpenGL ES 3.2 PowerVR", (3, 2));
+        assert_eq!(base_vertex_api(&es32), BaseVertexApi::EsCore);
+
+        let desktop = caps("4.5 (Core Profile) Mesa", (4, 5));
+        assert_eq!(base_vertex_api(&desktop), BaseVertexApi::Desktop);
+        assert_eq!(
+            base_vertex_api(&caps("3.0 Mesa", (3, 0))),
+            BaseVertexApi::Unsupported
+        );
+        assert_eq!(
+            base_vertex_api(&caps("3.1 Mesa", (3, 1))),
+            BaseVertexApi::Unsupported
+        );
+        assert_eq!(
+            base_vertex_api(&caps("3.2 (Core Profile) Mesa", (3, 2))),
+            BaseVertexApi::Desktop
+        );
+        let mut desktop_arb = caps("3.1 Mesa", (3, 1));
+        desktop_arb
+            .extensions
+            .insert(b"GL_ARB_draw_elements_base_vertex".to_vec());
+        assert_eq!(base_vertex_api(&desktop_arb), BaseVertexApi::Desktop);
+
+        let mut desktop_ext = caps("3.0 Mesa", (3, 0));
+        desktop_ext
+            .extensions
+            .insert(b"GL_EXT_draw_elements_base_vertex".to_vec());
+        assert_eq!(base_vertex_api(&desktop_ext), BaseVertexApi::Extension);
+
+        let mut no_context = caps("OpenGL ES 3.2 PowerVR", (3, 2));
+        no_context.valid = false;
+        assert_eq!(base_vertex_api(&no_context), BaseVertexApi::Unsupported);
+    }
+
+    #[test]
+    fn native_multi_draw_requires_its_full_extension_set() {
+        let mut es31 = caps("OpenGL ES 3.1 PowerVR", (3, 1));
+        es31.extensions
+            .insert(b"GL_EXT_draw_elements_base_vertex".to_vec());
+        assert_eq!(multi_draw_base_vertex_api(&es31), BaseVertexApi::Unsupported);
+        es31.extensions.insert(b"GL_EXT_multi_draw_arrays".to_vec());
+        assert_eq!(multi_draw_base_vertex_api(&es31), BaseVertexApi::Extension);
+
+        let es32 = caps("OpenGL ES 3.2 PowerVR", (3, 2));
+        assert_eq!(multi_draw_base_vertex_api(&es32), BaseVertexApi::Unsupported);
+        let mut es32_ext = es32.clone();
+        es32_ext
+            .extensions
+            .insert(b"GL_EXT_draw_elements_base_vertex".to_vec());
+        es32_ext.extensions.insert(b"GL_EXT_multi_draw_arrays".to_vec());
+        assert_eq!(multi_draw_base_vertex_api(&es32_ext), BaseVertexApi::Extension);
+
+        let mut desktop_30 = caps("3.0 Mesa", (3, 0));
+        assert_eq!(multi_draw_base_vertex_api(&desktop_30), BaseVertexApi::Unsupported);
+        desktop_30
+            .extensions
+            .insert(b"GL_ARB_draw_elements_base_vertex".to_vec());
+        assert_eq!(multi_draw_base_vertex_api(&desktop_30), BaseVertexApi::Desktop);
+
+        let mut desktop_ext = caps("3.0 Mesa", (3, 0));
+        desktop_ext
+            .extensions
+            .insert(b"GL_EXT_draw_elements_base_vertex".to_vec());
+        assert_eq!(multi_draw_base_vertex_api(&desktop_ext), BaseVertexApi::Unsupported);
+        desktop_ext.extensions.insert(b"GL_EXT_multi_draw_arrays".to_vec());
+        assert_eq!(multi_draw_base_vertex_api(&desktop_ext), BaseVertexApi::Extension);
+    }
+
+    #[test]
+    fn scratch_element_buffers_are_isolated_and_reset_per_context() {
+        let _guard = crate::tests::global_test_lock();
+        let first = 0x3A11usize;
+        let second = 0x3A22usize;
+        let group = 0x3A00usize;
+        reset_context(first);
+        reset_context(second);
+        reset_share_group(group);
+        SCRATCH_INDEX_BUFFERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([(first, group, 41), (second, group, 42)]);
+
+        assert_eq!(cached_scratch_index_buffer(first, group), Some(41));
+        assert_eq!(cached_scratch_index_buffer(second, group), Some(42));
+        reset_context(first);
+        assert_eq!(cached_scratch_index_buffer(first, group), None);
+        assert_eq!(cached_scratch_index_buffer(second, group), Some(42));
+        assert!(PENDING_SCRATCH_DELETES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(group, 41)));
+
+        reset_context(second);
+        reset_share_group(group);
+        assert!(!PENDING_SCRATCH_DELETES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(seen_group, _)| *seen_group == group));
+    }
+}

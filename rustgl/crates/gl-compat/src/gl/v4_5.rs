@@ -14,10 +14,19 @@ const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 const COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const COPY_WRITE_BUFFER: u32 = 0x8F37;
 const QUERY_BUFFER: u32 = 0x9192;
-static CLIP_ORIGIN: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0x8CA1);
-static CLIP_DEPTH: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0x935E);
+/// Clip-control state is context-local even when the desktop spelling is emulated.
+static CLIP_CONTROL: std::sync::Mutex<Vec<(usize, (u32, u32))>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn clip_control_state() -> (u32, u32) {
+    let context = crate::current_gl_context_key();
+    CLIP_CONTROL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(seen, _)| *seen == context)
+        .map_or((0x8CA1, 0x935E), |(_, state)| *state)
+}
 
 unsafe fn f<T: Copy>(name: &'static str) -> Option<T> {
     crate::driver_fn_cached::<T>(name)
@@ -104,32 +113,63 @@ pub unsafe extern "C" fn glClipControl(origin: u32, depth: u32) {
         crate::errors().set(INVALID_ENUM);
         return;
     }
-    CLIP_ORIGIN.store(origin, std::sync::atomic::Ordering::Relaxed);
-    CLIP_DEPTH.store(depth, std::sync::atomic::Ordering::Relaxed);
-    if let Some(call) = f::<unsafe extern "C" fn(u32, u32)>("glClipControl") {
-        call(origin, depth);
-        return;
-    }
-    if crate::gles3::caps().has(b"GL_EXT_clip_control\0") {
+    let caps = crate::gles3::caps();
+    let is_es = caps.version_string.trim_start().starts_with("OpenGL ES");
+    let desktop_core = !is_es
+        && renderer_core::parse_es_version(&caps.version_string)
+            .is_some_and(|version| version >= (4, 5));
+    let context = crate::current_gl_context_key();
+
+    // A non-null desktop core pointer may be a callable-but-unsupported GLES stub. Use it only
+    // when core GL 4.5 or GL_ARB_clip_control is actually present; the ES spelling requires its
+    // own advertised extension.
+    let called = if !is_es && (desktop_core || caps.has(b"GL_ARB_clip_control")) {
+        if let Some(call) = f::<unsafe extern "C" fn(u32, u32)>("glClipControl") {
+            call(origin, depth);
+            true
+        } else {
+            false
+        }
+    } else if caps.has(b"GL_EXT_clip_control") {
         if let Some(call) = f::<unsafe extern "C" fn(u32, u32)>("glClipControlEXT") {
             call(origin, depth);
-            return;
+            true
+        } else {
+            false
         }
-    }
-    if origin != LOWER_LEFT || depth != NEGATIVE_ONE_TO_ONE {
+    } else {
+        false
+    };
+    if !called && (origin != LOWER_LEFT || depth != NEGATIVE_ONE_TO_ONE) {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            crate::log("[GLCompat] clip-control mode is recorded but not supported by this GLES driver");
+            crate::log("[GLCompat] clip-control mode is not supported by this GLES driver");
+        }
+        crate::errors().set(INVALID_OPERATION);
+        return;
+    }
+
+    if called {
+        let mut states = CLIP_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, state)) = states.iter_mut().find(|(seen, _)| *seen == context) {
+            *state = (origin, depth);
+        } else {
+            states.push((context, (origin, depth)));
         }
     }
 }
 
 pub(crate) fn clip_control_value(pname: u32) -> Option<i32> {
+    let (origin, depth) = clip_control_state();
     match pname {
-        0x935C => Some(CLIP_ORIGIN.load(std::sync::atomic::Ordering::Relaxed) as i32),
-        0x935D => Some(CLIP_DEPTH.load(std::sync::atomic::Ordering::Relaxed) as i32),
+        0x935C => Some(origin as i32),
+        0x935D => Some(depth as i32),
         _ => None,
     }
+}
+
+pub(crate) fn reset_context(context: usize) {
+    CLIP_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
 }
 
 #[no_mangle]

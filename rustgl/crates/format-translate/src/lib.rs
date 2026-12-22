@@ -444,6 +444,30 @@ mod tests {
     }
 
     #[test]
+    fn conform_upload_preserves_bgr_inputs_for_the_checked_swizzler() {
+        let caps = RenderCaps::default();
+        let (internal, format, ty) = conform_upload(GL_RGBA8, GL_BGR, GL_UNSIGNED_BYTE, true, caps);
+        assert_eq!((internal, format, ty), (GL_RGBA8, GL_BGR, GL_UNSIGNED_BYTE));
+        assert!(is_bgr8(format, ty));
+
+        // The desktop BGRA storage alias becomes RGBA storage, but the external input layout
+        // must remain BGRA until gl-compat has converted its bytes.
+        let (internal, format, ty) = conform_upload(GL_BGRA as i32, GL_BGRA, GL_UNSIGNED_BYTE, true, caps);
+        assert_eq!((internal, format, ty), (GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE));
+        assert!(is_bgra8(format, ty));
+
+        let (internal, format, ty) = conform_upload(
+            GL_RGBA8,
+            GL_BGRA,
+            GL_UNSIGNED_INT_8_8_8_8_REV,
+            true,
+            caps,
+        );
+        assert_eq!((internal, format, ty), (GL_RGBA8, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV));
+        assert!(is_bgra8(format, ty));
+    }
+
+    #[test]
     fn devices_without_float_targets_fall_back_to_rgba8() {
         let caps = RenderCaps { float_rt: false, half_float_rt: false, norm16: false };
         assert_eq!(es_renderable_internal(GL_RGBA16F as u32, caps), GL_RGBA8 as u32);

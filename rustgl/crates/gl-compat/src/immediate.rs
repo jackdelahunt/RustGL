@@ -34,11 +34,24 @@ struct ImmediateState {
     uvs: Vec<f32>, // s, t per vertex
 }
 
-static IMM: Mutex<Option<ImmediateState>> = Mutex::new(None);
+/// The open immediate-mode primitive and current texcoord are GL context state, not process state.
+static IMM: Mutex<Vec<(usize, ImmediateState)>> = Mutex::new(Vec::new());
 
 fn with_imm<R>(f: impl FnOnce(&mut ImmediateState) -> R) -> R {
-    let mut g = IMM.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(ImmediateState::default))
+    let context = crate::current_gl_context_key();
+    let mut states = IMM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, state)) = states.iter_mut().find(|(seen, _)| *seen == context) {
+        return f(state);
+    }
+    states.push((context, ImmediateState::default()));
+    f(&mut states.last_mut().expect("just inserted immediate-mode state").1)
+}
+
+/// Drops shadows when EGL creates a context whose handle may have been used before.
+pub(crate) fn reset_context(context: usize) {
+    IMM.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen, _)| *seen != context);
 }
 
 /// ES has no `GL_QUAD_STRIP` or `GL_POLYGON`; both have an exact triangle equivalent.
@@ -290,5 +303,31 @@ mod tests {
             assert!(!resolve(n.as_bytes()).is_null(), "{n}");
         }
         assert!(resolve(b"glDrawArrays").is_null());
+    }
+
+    #[test]
+    fn immediate_primitive_state_is_isolated_per_egl_context() {
+        let _lock = crate::tests::global_test_lock();
+        let previous = crate::current_gl_context_key();
+        let first = 0x1A11usize;
+        let second = 0x1A22usize;
+        crate::reset_context_shadows(first);
+        crate::reset_context_shadows(second);
+
+        crate::set_current_gl_context(first as *mut std::ffi::c_void);
+        with_imm(|state| {
+            state.active = true;
+            state.uv = [0.25, 0.75];
+        });
+        crate::set_current_gl_context(second as *mut std::ffi::c_void);
+        assert!(!with_imm(|state| state.active));
+        assert_eq!(with_imm(|state| state.uv), [0.0, 0.0]);
+        crate::set_current_gl_context(first as *mut std::ffi::c_void);
+        assert!(with_imm(|state| state.active));
+        assert_eq!(with_imm(|state| state.uv), [0.25, 0.75]);
+
+        crate::reset_context_shadows(first);
+        crate::reset_context_shadows(second);
+        crate::set_current_gl_context(previous as *mut std::ffi::c_void);
     }
 }

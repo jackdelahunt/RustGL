@@ -169,6 +169,106 @@ background()
 draw(7,0,4)
 pixel((255,255,255,255), 'legacy disabled texture remains untextured despite bound atlas')
 
+# BGR uploads must honor the caller's unpack state, and a PBO pointer is an offset rather
+# than a host address. Read the resulting texture through the same legacy draw path.
+pixel_store = gl('glPixelStorei', None, U, I)
+tex_image_2d = gl('glTexImage2D', None, U,I,I,I,I,I,U,U,P)
+pixel_store(0x0CF2, 3)  # GL_UNPACK_ROW_LENGTH
+pixel_store(0x0CF3, 1)  # GL_UNPACK_SKIP_ROWS
+pixel_store(0x0CF4, 1)  # GL_UNPACK_SKIP_PIXELS
+pixel_store(0x0CF5, 1)  # GL_UNPACK_ALIGNMENT
+bgr_skipped = (C.c_ubyte * 15)(*([0] * 12 + [0, 0, 255]))
+tex_image_2d(0x0DE1, 0, 0x8058, 1, 1, 0, 0x80E0, 0x1401, bgr_skipped)
+for pname, value in ((0x0CF2, 0), (0x0CF3, 0), (0x0CF4, 0), (0x0CF5, 4)):
+    pixel_store(pname, value)
+enable(0x0DE1)
+background()
+draw(7,0,4)
+pixel((255,0,0,255), 'BGR 2D upload honors row length and pixel skips')
+disable(0x0DE1)
+
+pbo = U()
+gl('glGenBuffers', None, I, P)(1, C.byref(pbo))
+bind_buffer = gl('glBindBuffer', None, U, U)
+buffer_data = gl('glBufferData', None, U, Z, P, U)
+packed_bgr = (C.c_ubyte * 11)(*([0xAA] * 8 + [0, 0, 255]))
+bind_buffer(0x88EC, pbo.value)  # GL_PIXEL_UNPACK_BUFFER
+buffer_data(0x88EC, C.sizeof(packed_bgr), packed_bgr, 0x88E4)
+tex_image_2d(0x0DE1, 0, 0x8058, 1, 1, 0, 0x80E0, 0x1401, C.c_void_p(8))
+bound_pbo = I()
+get_i(0x88EF, C.byref(bound_pbo))  # GL_PIXEL_UNPACK_BUFFER_BINDING
+assert bound_pbo.value == pbo.value, 'BGR PBO upload did not restore the unpack-buffer binding'
+bind_buffer(0x88EC, 0)
+gl('glDeleteBuffers', None, I, P)(1, C.byref(pbo))
+enable(0x0DE1)
+background()
+draw(7,0,4)
+pixel((255,0,0,255), 'BGR 2D upload maps a PBO byte offset')
+disable(0x0DE1)
+
+# 3D uploads add image height and skip-images to the 2D unpack rules. Read layer 1
+# through an FBO to cover the direct image, direct subimage, and DSA subimage entry points.
+def origin_pixel(expected, label):
+    data = (C.c_ubyte * 4)()
+    read_pixels(0, 0, 1, 1, 0x1908, 0x1401, data)
+    no_error(label)
+    assert all(abs(a-b) <= 2 for a, b in zip(data, expected)), f'{label}: {list(data)} != {expected}'
+    print(f'PASS: {label}: {list(data)}', flush=True)
+
+framebuffer = U()
+gl('glGenFramebuffers', None, I, P)(1, C.byref(framebuffer))
+bind_framebuffer = gl('glBindFramebuffer', None, U, U)
+bind_framebuffer(0x8D40, framebuffer.value)
+attach_layer = gl('glFramebufferTextureLayer', None, U, U, U, I, I)
+check_framebuffer = gl('glCheckFramebufferStatus', U, U)
+
+image_3d = U()
+gl('glGenTextures', None, I, P)(1, C.byref(image_3d))
+gl('glBindTexture', None, U, U)(0x806F, image_3d.value)  # GL_TEXTURE_3D
+pixel_store(0x0CF2, 3)
+pixel_store(0x0CF3, 1)
+pixel_store(0x0CF4, 1)
+pixel_store(0x0CF5, 1)
+pixel_store(0x806E, 3)  # GL_UNPACK_IMAGE_HEIGHT
+pixel_store(0x806D, 1)  # GL_UNPACK_SKIP_IMAGES
+bgr_volume = (C.c_ubyte * 69)()
+for start, values in ((39, (0, 0, 255)), (66, (0, 255, 0))):
+    for index, value in enumerate(values):
+        bgr_volume[start + index] = value
+tex_image_3d = gl('glTexImage3D', None, U, I, I, I, I, I, I, U, U, P)
+tex_image_3d(0x806F, 0, 0x8058, 1, 1, 2, 0, 0x80E0, 0x1401, bgr_volume)
+for pname, value in ((0x0CF2, 0), (0x0CF3, 0), (0x0CF4, 0), (0x0CF5, 4), (0x806E, 0), (0x806D, 0)):
+    pixel_store(pname, value)
+attach_layer(0x8D40, 0x8CE0, image_3d.value, 0, 1)
+assert check_framebuffer(0x8D40) == 0x8CD5, '3D texture layer FBO is incomplete'
+origin_pixel((0,255,0,255), 'BGR glTexImage3D honors image height and skip images')
+
+tex_sub_image_3d = gl('glTexSubImage3D', None, U, I, I, I, I, I, I, I, U, U, P)
+sub_bgr = (C.c_ubyte * 3)(255, 0, 0)  # blue in BGR order
+tex_sub_image_3d(0x806F, 0, 0, 0, 1, 1, 1, 1, 0x80E0, 0x1401, sub_bgr)
+origin_pixel((0,0,255,255), 'BGR glTexSubImage3D conversion')
+
+image_3d_dsa = U()
+gl('glCreateTextures', None, U, I, P)(0x806F, 1, C.byref(image_3d_dsa))
+gl('glTextureStorage3D', None, U, I, U, I, I, I)(image_3d_dsa.value, 1, 0x8058, 1, 1, 2)
+pixel_store(0x0CF2, 3)
+pixel_store(0x0CF3, 1)
+pixel_store(0x0CF4, 1)
+pixel_store(0x0CF5, 1)
+pixel_store(0x806E, 3)
+pixel_store(0x806D, 1)
+texture_sub_image_3d = gl('glTextureSubImage3D', None, U, I, I, I, I, I, I, I, U, U, P)
+texture_sub_image_3d(image_3d_dsa.value, 0, 0, 0, 0, 1, 1, 2, 0x80E0, 0x1401, bgr_volume)
+for pname, value in ((0x0CF2, 0), (0x0CF3, 0), (0x0CF4, 0), (0x0CF5, 4), (0x806E, 0), (0x806D, 0)):
+    pixel_store(pname, value)
+attach_layer(0x8D40, 0x8CE0, image_3d_dsa.value, 0, 1)
+assert check_framebuffer(0x8D40) == 0x8CD5, 'DSA 3D texture layer FBO is incomplete'
+origin_pixel((0,255,0,255), 'BGR DSA glTextureSubImage3D honors image skips')
+bind_framebuffer(0x8D40, 0)
+gl('glDeleteFramebuffers', None, I, P)(1, C.byref(framebuffer))
+gl('glDeleteTextures', None, I, P)(1, C.byref(image_3d))
+gl('glDeleteTextures', None, I, P)(1, C.byref(image_3d_dsa))
+
 # Java-8-era entity lighting: current multitexture coordinate, no lightmap array.
 light = U()
 active(0x84C1)

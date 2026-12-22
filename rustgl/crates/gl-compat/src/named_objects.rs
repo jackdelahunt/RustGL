@@ -20,50 +20,55 @@ const GL_ARRAY_BUFFER: u32 = 0x8892;
 const GL_COPY_READ_BUFFER: u32 = 0x8F36;
 const GL_COPY_WRITE_BUFFER: u32 = 0x8F37;
 
-/// Textures seen created through `glCreateTextures`, so a later DSA call knows which target
-/// to bind them to. Names created any other way are still tracked by `glBindTexture`.
-static TEXTURES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// Texture names are unique only inside an EGL share group. Remember the target per group so
+/// independent contexts cannot alias the same numeric name to a different texture target.
+static TEXTURES: Mutex<Vec<(usize, Vec<(u32, u32)>)>> = Mutex::new(Vec::new());
+
+fn with_textures<R>(f: impl FnOnce(&mut Vec<(u32, u32)>) -> R) -> R {
+    let group = crate::current_gl_share_group_key();
+    let mut groups = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, textures)) = groups.iter_mut().find(|(seen, _)| *seen == group) {
+        return f(textures);
+    }
+    groups.push((group, Vec::new()));
+    f(&mut groups.last_mut().expect("just inserted texture target map").1)
+}
 
 /// Records the target a texture name is bound to.
 ///
 /// A texture name is per-target in GLES, so whichever call first pins a name decides where it
-/// lives. This existed only on the `glCreateTextures` path, so a name bound with plain
-/// `glBindTexture` was unknown to the DSA paths and they fell back to "assuming 2D" -- logged
-/// during a replay of Minecraft 1.21.11 for textures 0, 1, 2, 9, 17, 18 and 19.
+/// lives. Plain `glBindTexture` and `glCreateTextures` both feed this share-group shadow.
 pub(crate) fn note_texture_target(id: u32, target: u32) {
-    let mut v = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    match v.iter_mut().find(|(t, _)| *t == id) {
-        Some(e) => e.1 = target,
+    with_textures(|v| match v.iter_mut().find(|(texture, _)| *texture == id) {
+        Some(entry) => entry.1 = target,
         None => v.push((id, target)),
-    }
+    });
 }
 
 fn record_texture(id: u32, target: u32) {
-    let mut v = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if !v.iter().any(|(i, _)| *i == id) {
-        v.push((id, target));
-    }
+    with_textures(|v| {
+        if !v.iter().any(|(texture, _)| *texture == id) {
+            v.push((id, target));
+        }
+    });
 }
 
 fn set_texture_target(id: u32, target: u32) {
-    let mut v = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    match v.iter_mut().find(|(i, _)| *i == id) {
-        Some(e) => e.1 = target,
-        None => v.push((id, target)),
-    }
+    note_texture_target(id, target);
 }
 
 pub(crate) fn texture_target(id: u32) -> u32 {
-    let mut v = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = v.iter_mut().find(|(i, _)| *i == id) {
-        return e.1;
-    }
-    // Unknown name: default to 2D rather than failing. A texture we never saw created is
-    // almost always 2D, and raising GL_INVALID_OPERATION here is what turned a missing
-    // detail into "OpenGL error 1282" during framebuffer setup.
-    v.push((id, GL_TEXTURE_2D));
-    log_once_unknown_texture(id);
-    GL_TEXTURE_2D
+    with_textures(|v| {
+        if let Some((_, target)) = v.iter().find(|(texture, _)| *texture == id) {
+            return *target;
+        }
+        // Unknown name: default to 2D rather than failing. A texture we never saw created is
+        // almost always 2D, and raising GL_INVALID_OPERATION here turned a missing detail into
+        // "OpenGL error 1282" during framebuffer setup.
+        v.push((id, GL_TEXTURE_2D));
+        log_once_unknown_texture(id);
+        GL_TEXTURE_2D
+    })
 }
 
 static UNKNOWN_TEXTURE_LOGGED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -106,7 +111,17 @@ pub fn mark_error_site(site: &str) {
 ///
 /// The same fallback covers drivers that do not implement multisample textures at all: the
 /// real allocation is attempted first and the renderbuffer path is used only if it fails.
-static MSAA_SUBSTITUTE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+static MSAA_SUBSTITUTE: Mutex<Vec<(usize, Vec<(u32, u32)>)>> = Mutex::new(Vec::new());
+
+fn with_msaa_substitutes<R>(f: impl FnOnce(&mut Vec<(u32, u32)>) -> R) -> R {
+    let group = crate::current_gl_share_group_key();
+    let mut groups = MSAA_SUBSTITUTE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, substitutes)) = groups.iter_mut().find(|(seen, _)| *seen == group) {
+        return f(substitutes);
+    }
+    groups.push((group, Vec::new()));
+    f(&mut groups.last_mut().expect("just inserted multisample map").1)
+}
 
 const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_STENCIL_ATTACHMENT: u32 = 0x8D20;
@@ -125,20 +140,46 @@ fn is_depth_or_stencil(fmt: u32) -> bool {
 }
 
 fn record_msaa_substitute(tex: u32, rbo: u32) {
-    let mut v = MSAA_SUBSTITUTE.lock().unwrap_or_else(|e| e.into_inner());
-    match v.iter_mut().find(|(t, _)| *t == tex) {
-        Some(e) => e.1 = rbo,
+    with_msaa_substitutes(|v| match v.iter_mut().find(|(seen, _)| *seen == tex) {
+        Some(entry) => entry.1 = rbo,
         None => v.push((tex, rbo)),
-    }
+    });
 }
 
 pub(crate) fn msaa_substitute_for(tex: u32) -> Option<u32> {
-    MSAA_SUBSTITUTE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(t, _)| *t == tex)
-        .map(|(_, r)| *r)
+    with_msaa_substitutes(|v| v.iter().find(|(seen, _)| *seen == tex).map(|(_, rbo)| *rbo))
+}
+
+/// Clears target/substitution metadata when the last context in a share group is gone.
+pub(crate) fn reset_share_group(group: usize) {
+    TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != group);
+    MSAA_SUBSTITUTE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != group);
+}
+
+/// Drops stale DSA texture metadata after successful deletion, including any renderbuffer that
+/// stood in for an unsupported multisample texture.
+pub(crate) fn forget_textures(deleted: &[u32]) {
+    if deleted.is_empty() {
+        return;
+    }
+    with_textures(|known| known.retain(|(seen, _)| !deleted.contains(seen)));
+    let substitutes = with_msaa_substitutes(|known| {
+        let mut removed = Vec::new();
+        known.retain(|(texture, rbo)| {
+            if deleted.contains(texture) {
+                removed.push(*rbo);
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    });
+    if !substitutes.is_empty() {
+        if let Some(delete) = driver_fn_cached::<unsafe extern "C" fn(i32, *const u32)>("glDeleteRenderbuffers") {
+            unsafe { delete(substitutes.len() as i32, substitutes.as_ptr()) };
+        }
+    }
 }
 
 /// Allocates a multisample renderbuffer holding the same depth/stencil storage the texture
@@ -1368,12 +1409,12 @@ pub unsafe extern "C" fn glMultiDrawElementsBaseVertex(
         return;
     }
     type MultiDraw = unsafe extern "C" fn(u32, *const i32, u32, *const *const c_void, i32, *const i32);
-    if let Some(draw) = driver_fn_cached::<MultiDraw>("glMultiDrawElementsBaseVertex") {
+    if let Some(draw) = crate::gl::v3_3::native_multi_draw_base_vertex::<MultiDraw>() {
         return draw(mode, counts, ty, indices, draw_count, base_vertices);
     }
-    // Per-draw fallback through the base-vertex emulation in gl::v3_3: on drivers whose GLES
-    // has no base-vertex drawing (GLES 3.0/3.1 DDKs) each sub-draw is re-based on the CPU
-    // instead of being dropped.
+    // Per-draw fallback through the base-vertex emulation in gl::v3_3: an advertised core or
+    // EXT capability is used natively; otherwise each sub-draw is rebased on the CPU instead
+    // of calling a callable-but-unsupported GLES stub.
     for i in 0..draw_count as isize {
         crate::gl::v3_3::glDrawElementsBaseVertex(
             mode,
@@ -1471,19 +1512,19 @@ mod tests {
 
     #[test]
     fn a_multisample_texture_still_remembers_its_type() {
-        MSAA_SUBSTITUTE.lock().unwrap().clear();
-        TEXTURES.lock().unwrap().clear();
+        with_msaa_substitutes(|v| v.clear());
+        with_textures(|v| v.clear());
         record_texture(42, GL_TEXTURE_2D_MULTISAMPLE);
         assert_eq!(texture_target(42), GL_TEXTURE_2D_MULTISAMPLE);
     }
 
     #[test]
     fn substitutions_are_looked_up_by_texture_name() {
-        MSAA_SUBSTITUTE.lock().unwrap().clear();
+        with_msaa_substitutes(|v| v.clear());
         assert_eq!(msaa_substitute_for(5), None);
         record_msaa_substitute(5, 99);
         assert_eq!(msaa_substitute_for(5), Some(99));
-        MSAA_SUBSTITUTE.lock().unwrap().clear();
+        with_msaa_substitutes(|v| v.clear());
     }
 
     #[test]

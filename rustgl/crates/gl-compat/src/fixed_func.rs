@@ -166,14 +166,46 @@ impl FixedFuncState {
     }
 }
 
-static FF: Mutex<Option<FixedFuncState>> = Mutex::new(None);
+/// Legacy GL state belongs to an EGL context. A process-global value let one context's matrix,
+/// client arrays, texture enables and current color leak into another context on the same thread.
+static FF: Mutex<Vec<(usize, FixedFuncState)>> = Mutex::new(Vec::new());
 
 fn with_ff<R>(f: impl FnOnce(&mut FixedFuncState) -> R) -> R {
-    let mut g = FF.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
-        *g = Some(FixedFuncState::new());
+    let context = crate::current_gl_context_key();
+    let mut states = FF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, state)) = states.iter_mut().find(|(seen, _)| *seen == context) {
+        return f(state);
     }
-    f(g.as_mut().unwrap())
+    states.push((context, FixedFuncState::new()));
+    f(&mut states.last_mut().expect("just inserted fixed-function state").1)
+}
+
+/// Drops shadows when EGL creates a context whose handle may have been used before.
+pub(crate) fn reset_context(context: usize) {
+    FF.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen, _)| *seen != context);
+}
+
+/// Mirrors GL's automatic detachment of a deleted buffer from this context's legacy arrays.
+/// Clear the pointer too: after detachment it must not be reinterpreted as a client-memory
+/// address by the fixed-function draw emulator.
+pub(crate) fn forget_buffers(deleted: &[u32]) {
+    let forget = |array: &mut ClientArray| {
+        if array.buffer != 0 && deleted.contains(&array.buffer) {
+            array.buffer = 0;
+            array.ptr = 0;
+        }
+    };
+    with_ff(|state| {
+        forget(&mut state.vertex);
+        forget(&mut state.color);
+        forget(&mut state.texcoord);
+        forget(&mut state.normal);
+        for array in &mut state.texcoord_x {
+            forget(array);
+        }
+    });
 }
 
 // ----- Matrix stack -----
@@ -820,4 +852,36 @@ pub fn set_current_texcoord(unit: usize, s: f32, t: f32) {
 #[inline]
 pub fn current_texcoord(unit: usize) -> [f32; 2] {
     with_ff(|state| state.current_uv.get(unit).copied().unwrap_or([0.0; 2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_function_state_is_isolated_per_egl_context() {
+        let _lock = crate::tests::global_test_lock();
+        let previous = crate::current_gl_context_key();
+        let first = 0xFA11usize;
+        let second = 0xFA22usize;
+        crate::reset_context_shadows(first);
+        crate::reset_context_shadows(second);
+
+        crate::set_current_gl_context(first as *mut std::ffi::c_void);
+        gl_color4f(0.25, 0.5, 0.75, 1.0);
+        gl_matrix_mode(GL_MODELVIEW);
+        gl_translatef(3.0, 4.0, 5.0);
+
+        crate::set_current_gl_context(second as *mut std::ffi::c_void);
+        assert_eq!(current_color(), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(modelview_matrix(), Mat4::identity().0);
+        gl_color4f(0.0, 1.0, 0.0, 1.0);
+
+        crate::set_current_gl_context(first as *mut std::ffi::c_void);
+        assert_eq!(current_color(), [0.25, 0.5, 0.75, 1.0]);
+        assert_ne!(modelview_matrix(), Mat4::identity().0);
+        crate::reset_context_shadows(first);
+        crate::reset_context_shadows(second);
+        crate::set_current_gl_context(previous as *mut std::ffi::c_void);
+    }
 }

@@ -25,7 +25,7 @@ log instead of failing silently:
 
 | what refuses | what this renderer does now |
 |---|---|
-| `eglChooseConfig` matched **zero** configs | retries with plainer requirements: first without multisampling and stencil, then without alpha and with depth clamped to 16, then with only the surface and renderable requirements. Every step is logged, including the one that matched. |
+| `eglChooseConfig` matched **zero** configs | retries with plainer requirements: first without multisampling and stencil, then without alpha while preserving requested depth, then with depth clamped to 16, and finally with only the surface and renderable requirements. Every step is logged, including the actual depth size of the selected config when available. |
 | `eglCreateContext` refused the rewritten list | retries verbatim, then with a minimal ES 3 list, then an ES 2 list, then no list at all |
 | the game objects to the version it was told | `RENDERER_GL_VERSION=33` or `43` forces a lower claim without a rebuild |
 
@@ -42,9 +42,11 @@ The log lines to look for:
 [GLBridge] eglChooseConfig: the requested config matched nothing; retry 1 matched 12
 ```
 
-**A config found by relaxing is a plainer config.** If retry 1 dropped stencil, the game
-runs without a stencil buffer; if it clamped depth, z-fighting becomes more likely. That is
-the trade: a plainer frame rather than no frame, and the log says which one you got.
+**A config found by relaxing is a plainer config.** Retry 1 drops stencil and multisampling;
+retry 2 also drops alpha while keeping the requested depth; retry 3 is the first one that may
+clamp depth to 16 bits, which can make z-fighting more visible. Retry 4 drops the depth
+requirement. The log reports the actual depth size of the selected config when EGL exposes it.
+That is the trade: a plainer frame rather than no frame.
 
 **`RENDERER_GL_VERSION` is a triage switch, not a setting.** Set it, see whether the game
 starts, then unset it. If the game only starts with `33`, the bug is in what this layer

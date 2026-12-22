@@ -30,7 +30,7 @@
 
 use super::*;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 /// DSA buffer: name -> what this layer knows about it.
@@ -46,18 +46,32 @@ struct DsaBuffer {
     targets: Vec<u32>,
 }
 
-/// DSA buffer: name -> allocation, source target, materialised targets.
-static BUFFERS: Mutex<Vec<(u32, DsaBuffer)>> = Mutex::new(Vec::new());
-/// DSA texture: name -> the target it was created for.
-static TEXTURES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-/// DSA vertex array names.
-static VAOS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Generic lazily-created state keyed by context or share-group identity.
+fn with_keyed<R, T: Default>(
+    map: &Mutex<Vec<(usize, T)>>,
+    key: usize,
+    f: impl FnOnce(&mut T) -> R,
+) -> R {
+    let mut entries = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, state)) = entries.iter_mut().find(|(seen, _)| *seen == key) {
+        return f(state);
+    }
+    entries.push((key, T::default()));
+    f(&mut entries.last_mut().expect("just inserted keyed state").1)
+}
 
-/// Debug callback storage: (callback_fn, user_param as usize)
-static DEBUG_CALLBACK: Mutex<Option<(extern "C" fn(u32, u32, u32, u32, i32, *const c_char, *const c_void), usize)>> = Mutex::new(None);
+/// DSA buffer metadata belongs to shareable buffer names.
+static BUFFERS: Mutex<Vec<(usize, Vec<(u32, DsaBuffer)>)>> = Mutex::new(Vec::new());
+/// DSA vertex array names are context-local.
+static VAOS: Mutex<Vec<(usize, Vec<u32>)>> = Mutex::new(Vec::new());
 
-/// Debug message log storage for glGetDebugMessageLog
-static DEBUG_LOG: Mutex<Vec<DebugLogEntry>> = Mutex::new(Vec::new());
+type DebugCallback = Option<(
+    extern "C" fn(u32, u32, u32, u32, i32, *const c_char, *const c_void),
+    usize,
+)>;
+/// Debug callback, message log, filters and group stack are context state.
+static DEBUG_CALLBACK: Mutex<Vec<(usize, DebugCallback)>> = Mutex::new(Vec::new());
+static DEBUG_LOG: Mutex<Vec<(usize, Vec<DebugLogEntry>)>> = Mutex::new(Vec::new());
 
 /// Maximum debug log entries to store
 const MAX_DEBUG_LOG_ENTRIES: usize = 1024;
@@ -72,10 +86,10 @@ struct DebugFilter {
     ids: Vec<u32>,
 }
 
-static DEBUG_FILTERS: Mutex<Vec<DebugFilter>> = Mutex::new(Vec::new());
+static DEBUG_FILTERS: Mutex<Vec<(usize, Vec<DebugFilter>)>> = Mutex::new(Vec::new());
 
 /// Debug group stack
-static DEBUG_GROUPS: Mutex<Vec<DebugGroup>> = Mutex::new(Vec::new());
+static DEBUG_GROUPS: Mutex<Vec<(usize, Vec<DebugGroup>)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug)]
 struct DebugGroup {
@@ -143,14 +157,17 @@ const GL_DONT_CARE: u32 = 0x1100;
 /// `glVertexAttribPointer` was called. So the format has to be remembered, and re-applied as
 /// a pointer call whenever the VAO's buffer binding changes. Skipping this leaves every
 /// attribute reading buffer 0, and the frame is blank with no GL error to explain it.
-static ATTR_FORMATS: Mutex<Vec<(u32, u32, i32, u32, bool, u32, u32)>> = Mutex::new(Vec::new());
+static ATTR_FORMATS: Mutex<Vec<(usize, Vec<(u32, u32, i32, u32, bool, u32, u32)>)>> = Mutex::new(Vec::new());
 
 /// Buffer bound to a vertex array via `glVertexArrayVertexBuffer` or `glBindVertexBuffer`: (vao, buffer, offset, stride).
-static VAO_BUFFERS: Mutex<Vec<(u32, u32, isize, i32)>> = Mutex::new(Vec::new());
+static VAO_BUFFERS: Mutex<Vec<(usize, Vec<(u32, u32, isize, i32)>)>> = Mutex::new(Vec::new());
+/// Buffer storage behavior is a driver/context property and can differ between EGL contexts.
+static BUFFER_STORAGE_SHARED: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+/// Diagnostic de-duplication for per-share-group mirrored buffer objects.
+static MIRRORED: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
 
 fn with_formats<R>(f: impl FnOnce(&mut Vec<(u32, u32, i32, u32, bool, u32, u32)>) -> R) -> R {
-    let mut g = ATTR_FORMATS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.as_mut())
+    with_keyed(&ATTR_FORMATS, crate::current_gl_context_key(), f)
 }
 
 /// Records an attribute description and, if the vertex array already has a buffer bound,
@@ -192,8 +209,7 @@ unsafe fn record_format(
 }
 
 fn with_buffers_vao<R>(f: impl FnOnce(&mut Vec<(u32, u32, isize, i32)>) -> R) -> R {
-    let mut g = VAO_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.as_mut())
+    with_keyed(&VAO_BUFFERS, crate::current_gl_context_key(), f)
 }
 
 /// Re-applies `glVertexAttribPointer` for every attribute of `vao` that has a recorded format,
@@ -234,18 +250,11 @@ const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 const GL_NO_ERROR: u32 = 0;
 
 fn with_buffers<R>(f: impl FnOnce(&mut Vec<(u32, DsaBuffer)>) -> R) -> R {
-    let mut g = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.as_mut())
-}
-
-fn with_textures<R>(f: impl FnOnce(&mut Vec<(u32, u32)>) -> R) -> R {
-    let mut g = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.as_mut())
+    with_keyed(&BUFFERS, crate::current_gl_share_group_key(), f)
 }
 
 fn with_vaos<R>(f: impl FnOnce(&mut Vec<u32>) -> R) -> R {
-    let mut g = VAOS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.as_mut())
+    with_keyed(&VAOS, crate::current_gl_context_key(), f)
 }
 
 fn log_once(flag: &AtomicBool, msg: &str) {
@@ -355,8 +364,8 @@ pub(crate) unsafe fn note_buffer_target(buffer: u32, target: u32) {
 /// the size; a per-target one reports zero. Getting this backwards is not cosmetic — it decides
 /// whether the client's bytes survive being bound a second time.
 pub(crate) unsafe fn buffer_storage_is_shared() -> bool {
-    static SHARED: AtomicU8 = AtomicU8::new(0);
-    match SHARED.load(Ordering::Relaxed) {
+    let context = crate::current_gl_context_key();
+    match with_keyed(&BUFFER_STORAGE_SHARED, context, |state| *state) {
         1 => return true,
         2 => return false,
         _ => {}
@@ -394,7 +403,7 @@ pub(crate) unsafe fn buffer_storage_is_shared() -> bool {
     // A driver that refused the probe leaves size at zero; treat that as per-target, which only
     // costs a copy on a driver that has not been measured otherwise.
     let shared = size == 16;
-    SHARED.store(if shared { 1 } else { 2 }, Ordering::Relaxed);
+    with_keyed(&BUFFER_STORAGE_SHARED, context, |state| *state = if shared { 1 } else { 2 });
     log(&format!(
         "[GLCompat] buffer storage probe: {}",
         if shared {
@@ -455,13 +464,13 @@ unsafe fn copy_buffer_contents(
 /// Says once per mirror that data had to be copied, because the alternative — a buffer that is
 /// silently empty on one target — is invisible until a frame is blank.
 fn log_mirrored(buffer: u32, from: u32, to: u32, size: i64) {
-    static MIRRORED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let group = crate::current_gl_share_group_key();
     let first = {
         let mut g = MIRRORED.lock().unwrap_or_else(|e| e.into_inner());
-        if g.iter().any(|(b, t)| *b == buffer && *t == to) {
+        if g.iter().any(|(seen_group, b, t)| *seen_group == group && *b == buffer && *t == to) {
             false
         } else {
-            g.push((buffer, to));
+            g.push((group, buffer, to));
             true
         }
     };
@@ -1095,7 +1104,14 @@ pub unsafe extern "C" fn glDisableVertexArrayAttrib(vao: u32, index: u32) {
 
 /// Binds a DSA texture to the target it was created for, so the target-bound ES calls apply.
 pub(crate) unsafe fn bind_dsa_texture(id: u32) -> Option<u32> {
-    let target = with_textures(|v| v.iter().find(|(t, _)| *t == id).map(|(_, tg)| *tg))?;
+    // `glCreateTextures` is implemented by named_objects; consult its share-group target table
+    // instead of a second, never-populated shadow. Otherwise DSA storage/subimage calls silently
+    // fail to find the target for every texture created through the resolver.
+    let target = crate::named_objects::texture_target(id);
+    if !crate::named_objects::is_bindable_texture_target(target) {
+        errors().set(GL_INVALID_OPERATION);
+        return None;
+    }
     let Some(bind) = driver_fn_cached::<unsafe extern "C" fn(u32, u32)>("glBindTexture") else {
         errors().set(GL_INVALID_OPERATION);
         return None;
@@ -1160,19 +1176,17 @@ pub unsafe extern "C" fn glTextureSubImage2D(
         errors().set(GL_INVALID_OPERATION);
         return;
     };
-    let (fmt, ty, owned) = match super::convert_pixel_upload(w, h, format, ty, pixels) {
-        Some((f, t, v)) => (f, t, Some(v)),
-        None => (format, ty, None),
-    };
-    let ptr = match &owned {
-        Some(v) => v.as_ptr() as *const c_void,
-        None => pixels,
+    let upload = match super::prepare_pixel_upload(w, h, format, ty, pixels) {
+        Some(upload) => upload,
+        None => return,
     };
     if let Some(f) = driver_fn_cached::<
         unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     >("glTexSubImage2D")
     {
-        f(target, level, xoffset, yoffset, w, h, fmt, ty, ptr);
+        super::dispatch_pixel_upload(&upload, pixels, |format, ty, source| unsafe {
+            f(target, level, xoffset, yoffset, w, h, format, ty, source)
+        });
     } else {
         errors().set(GL_INVALID_OPERATION);
     }
@@ -1197,11 +1211,17 @@ pub unsafe extern "C" fn glTextureSubImage3D(
         errors().set(GL_INVALID_OPERATION);
         return;
     };
+    let upload = match super::prepare_pixel_upload_3d(w, h, d, format, ty, pixels) {
+        Some(upload) => upload,
+        None => return,
+    };
     if let Some(f) = driver_fn_cached::<
         unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     >("glTexSubImage3D")
     {
-        f(target, level, xoffset, yoffset, zoffset, w, h, d, format, ty, pixels);
+        super::dispatch_pixel_upload(&upload, pixels, |format, ty, source| unsafe {
+            f(target, level, xoffset, yoffset, zoffset, w, h, d, format, ty, source)
+        });
     } else {
         errors().set(GL_INVALID_OPERATION);
     }
@@ -1235,9 +1255,9 @@ pub unsafe extern "C" fn glMemoryBarrierByRegion(barriers: u32) {
 
 /// Internal helper: log a debug message through the callback and log buffer.
 unsafe fn debug_log(source: u32, type_: u32, id: u32, severity: u32, message: &str) {
-    // Store in log buffer
-    {
-        let mut log = DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let context = crate::current_gl_context_key();
+    // Store in the current context's log buffer.
+    with_keyed(&DEBUG_LOG, context, |log| {
         log.push(DebugLogEntry {
             source,
             type_,
@@ -1248,13 +1268,10 @@ unsafe fn debug_log(source: u32, type_: u32, id: u32, severity: u32, message: &s
         if log.len() > MAX_DEBUG_LOG_ENTRIES {
             log.remove(0);
         }
-    }
+    });
 
-    // Call callback if registered
-    let callback = {
-        let guard = DEBUG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-        *guard
-    };
+    // Call the callback registered for this context, if any.
+    let callback = with_keyed(&DEBUG_CALLBACK, context, |callback| *callback);
     if let Some((cb_fn, user_param)) = callback {
         // Convert message to C string
         let c_msg = std::ffi::CString::new(message).unwrap_or_default();
@@ -1264,22 +1281,23 @@ unsafe fn debug_log(source: u32, type_: u32, id: u32, severity: u32, message: &s
 
 /// Check if a message passes the current debug filters
 fn debug_filter_passes(source: u32, type_: u32, severity: u32, id: u32) -> bool {
-    let filters = DEBUG_FILTERS.lock().unwrap_or_else(|e| e.into_inner());
-    if filters.is_empty() {
-        // Default: all messages pass
-        return true;
-    }
-    for filter in filters.iter() {
-        let source_match = filter.source == GL_DONT_CARE || filter.source == source;
-        let type_match = filter.type_ == GL_DONT_CARE || filter.type_ == type_;
-        let severity_match = filter.severity == GL_DONT_CARE || filter.severity == severity;
-        let id_match = filter.ids.is_empty() || filter.ids.contains(&id);
-        if source_match && type_match && severity_match && id_match {
-            return filter.enabled;
+    with_keyed(&DEBUG_FILTERS, crate::current_gl_context_key(), |filters| {
+        if filters.is_empty() {
+            // Default: all messages pass
+            return true;
         }
-    }
-    // Default deny if filters exist but none match
-    false
+        for filter in filters.iter() {
+            let source_match = filter.source == GL_DONT_CARE || filter.source == source;
+            let type_match = filter.type_ == GL_DONT_CARE || filter.type_ == type_;
+            let severity_match = filter.severity == GL_DONT_CARE || filter.severity == severity;
+            let id_match = filter.ids.is_empty() || filter.ids.contains(&id);
+            if source_match && type_match && severity_match && id_match {
+                return filter.enabled;
+            }
+        }
+        // Default deny if filters exist but none match.
+        false
+    })
 }
 
 #[no_mangle]
@@ -1287,15 +1305,16 @@ pub unsafe extern "C" fn glDebugMessageCallback(
     callback: *const c_void,
     user_param: *const c_void,
 ) {
-    let mut guard = DEBUG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if callback.is_null() {
-        *guard = None;
-    } else {
-        *guard = Some((
-            std::mem::transmute::<*const c_void, extern "C" fn(u32, u32, u32, u32, i32, *const c_char, *const c_void)>(callback),
-            user_param as usize,
-        ));
-    }
+    with_keyed(&DEBUG_CALLBACK, crate::current_gl_context_key(), |guard| {
+        if callback.is_null() {
+            *guard = None;
+        } else {
+            *guard = Some((
+                std::mem::transmute::<*const c_void, extern "C" fn(u32, u32, u32, u32, i32, *const c_char, *const c_void)>(callback),
+                user_param as usize,
+            ));
+        }
+    });
 }
 
 #[no_mangle]
@@ -1324,17 +1343,18 @@ pub unsafe extern "C" fn glDebugMessageControl(
         let slice = std::slice::from_raw_parts(ids, count as usize);
         filter_ids.extend_from_slice(slice);
     }
-    let mut filters = DEBUG_FILTERS.lock().unwrap_or_else(|e| e.into_inner());
-    // Remove existing filter for same source/type/severity if no specific IDs
-    if filter_ids.is_empty() {
-        filters.retain(|f| !(f.source == source && f.type_ == type_ && f.severity == severity && f.ids.is_empty()));
-    }
-    filters.push(DebugFilter {
-        source,
-        type_,
-        severity,
-        enabled: enabled != 0,
-        ids: filter_ids,
+    with_keyed(&DEBUG_FILTERS, crate::current_gl_context_key(), |filters| {
+        // Remove existing filter for same source/type/severity if no specific IDs.
+        if filter_ids.is_empty() {
+            filters.retain(|f| !(f.source == source && f.type_ == type_ && f.severity == severity && f.ids.is_empty()));
+        }
+        filters.push(DebugFilter {
+            source,
+            type_,
+            severity,
+            enabled: enabled != 0,
+            ids: filter_ids,
+        });
     });
 }
 
@@ -1402,15 +1422,16 @@ pub unsafe extern "C" fn glPushDebugGroup(
             .map(|&c| c as char)
             .collect::<String>()
     };
-    let mut groups = DEBUG_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    groups.push(DebugGroup { source, id, message: msg.clone() });
+    with_keyed(&DEBUG_GROUPS, crate::current_gl_context_key(), |groups| {
+        groups.push(DebugGroup { source, id, message: msg.clone() });
+    });
     debug_log(source, GL_DEBUG_TYPE_PUSH_GROUP, id, GL_DEBUG_SEVERITY_NOTIFICATION, &msg);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn glPopDebugGroup() {
-    let mut groups = DEBUG_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(group) = groups.pop() {
+    let group = with_keyed(&DEBUG_GROUPS, crate::current_gl_context_key(), |groups| groups.pop());
+    if let Some(group) = group {
         debug_log(group.source, GL_DEBUG_TYPE_POP_GROUP, group.id, GL_DEBUG_SEVERITY_NOTIFICATION, &group.message);
     }
 }
@@ -1426,38 +1447,39 @@ pub unsafe extern "C" fn glGetDebugMessageLog(
     lengths: *mut i32,
     message_log: *mut c_char,
 ) -> u32 {
-    let log = DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let available = log.len().min(count as usize);
-    if available == 0 {
-        return 0;
-    }
-    let mut total_chars = 0;
-    for i in 0..available {
-        let entry = &log[i];
-        if !sources.is_null() {
-            *sources.add(i) = entry.source;
+    with_keyed(&DEBUG_LOG, crate::current_gl_context_key(), |log| unsafe {
+        let available = log.len().min(count as usize);
+        if available == 0 {
+            return 0;
         }
-        if !types.is_null() {
-            *types.add(i) = entry.type_;
+        let mut total_chars = 0;
+        for i in 0..available {
+            let entry = &log[i];
+            if !sources.is_null() {
+                *sources.add(i) = entry.source;
+            }
+            if !types.is_null() {
+                *types.add(i) = entry.type_;
+            }
+            if !ids.is_null() {
+                *ids.add(i) = entry.id;
+            }
+            if !severities.is_null() {
+                *severities.add(i) = entry.severity;
+            }
+            let msg_len = entry.message.len();
+            total_chars += msg_len + 1; // +1 for null terminator
+            if !lengths.is_null() {
+                *lengths.add(i) = msg_len as i32;
+            }
+            if !message_log.is_null() && buf_size > total_chars as i32 {
+                let dest = message_log.add(total_chars - msg_len - 1) as *mut u8;
+                std::ptr::copy_nonoverlapping(entry.message.as_ptr(), dest, msg_len);
+                *dest.add(msg_len) = 0;
+            }
         }
-        if !ids.is_null() {
-            *ids.add(i) = entry.id;
-        }
-        if !severities.is_null() {
-            *severities.add(i) = entry.severity;
-        }
-        let msg_len = entry.message.len();
-        total_chars += msg_len + 1; // +1 for null terminator
-        if !lengths.is_null() {
-            *lengths.add(i) = msg_len as i32;
-        }
-        if !message_log.is_null() && buf_size > total_chars as i32 {
-            let dest = message_log.add(total_chars - msg_len - 1) as *mut u8;
-            std::ptr::copy_nonoverlapping(entry.message.as_ptr(), dest, msg_len);
-            *dest.add(msg_len) = 0;
-        }
-    }
-    available as u32
+        available as u32
+    })
 }
 
 #[no_mangle]
@@ -1527,22 +1549,24 @@ pub unsafe extern "C" fn glGetPointerv(pname: u32, params: *mut *mut c_void) {
         return;
     }
     match pname {
-        GL_DEBUG_CALLBACK_FUNCTION => {
-            let guard = DEBUG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fn_ptr, _)) = *guard {
-                *params = fn_ptr as *mut c_void;
-            } else {
-                *params = std::ptr::null_mut();
-            }
-        }
-        GL_DEBUG_CALLBACK_USER_PARAM => {
-            let guard = DEBUG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, user_param)) = *guard {
-                *params = user_param as *mut c_void;
-            } else {
-                *params = std::ptr::null_mut();
-            }
-        }
+        GL_DEBUG_CALLBACK_FUNCTION => with_keyed(
+            &DEBUG_CALLBACK,
+            crate::current_gl_context_key(),
+            |guard| unsafe {
+                *params = (*guard)
+                    .map(|(fn_ptr, _)| fn_ptr as *mut c_void)
+                    .unwrap_or(std::ptr::null_mut());
+            },
+        ),
+        GL_DEBUG_CALLBACK_USER_PARAM => with_keyed(
+            &DEBUG_CALLBACK,
+            crate::current_gl_context_key(),
+            |guard| unsafe {
+                *params = (*guard)
+                    .map(|(_, user_param)| user_param as *mut c_void)
+                    .unwrap_or(std::ptr::null_mut());
+            },
+        ),
         _ => {
             errors().set(GL_INVALID_ENUM);
         }
@@ -1654,6 +1678,52 @@ pub unsafe extern "C" fn glBindImageTextures(first: u32, count: i32, textures: *
         }
     }
     errors().set(GL_INVALID_OPERATION);
+}
+
+/// Removes emulated per-context state when an EGLContext is destroyed or its handle is reused.
+pub(crate) fn reset_context(context: usize) {
+    VAOS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    ATTR_FORMATS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    VAO_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    DEBUG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    DEBUG_FILTERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    DEBUG_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    BUFFER_STORAGE_SHARED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+}
+
+/// Removes DSA bookkeeping for shareable objects once their EGL share group has no contexts.
+pub(crate) fn reset_share_group(group: usize) {
+    BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != group);
+    MIRRORED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _, _)| *seen != group);
+}
+
+/// Forgets DSA buffer metadata on successful deletion so a later reused GL name is not mistaken
+/// for the old allocation. Vertex-buffer references are context-local and are detached only from
+/// the current context's VAOs here; the shared storage metadata is keyed by the EGL share group.
+pub(crate) fn forget_buffers(deleted: &[u32]) {
+    if deleted.is_empty() {
+        return;
+    }
+    let group = crate::current_gl_share_group_key();
+    with_buffers(|known| known.retain(|(seen, _)| !deleted.contains(seen)));
+    with_buffers_vao(|bindings| {
+        bindings.retain(|(_, buffer, _, _)| *buffer == 0 || !deleted.contains(buffer));
+    });
+    MIRRORED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen, id, _)| *seen != group || !deleted.contains(id));
+}
+
+/// Forgets emulated per-VAO metadata on successful deletion.
+pub(crate) fn forget_vertex_arrays(deleted: &[u32]) {
+    if deleted.is_empty() {
+        return;
+    }
+    with_vaos(|known| known.retain(|seen| !deleted.contains(seen)));
+    with_formats(|formats| formats.retain(|(vao, ..)| !deleted.contains(vao)));
+    with_buffers_vao(|buffers| buffers.retain(|(vao, ..)| !deleted.contains(vao)));
 }
 
 /// Every DSA name this module exports, paired with the symbol that backs it. Used by the
