@@ -2414,6 +2414,19 @@ pub(crate) unsafe fn dispatch_pixel_upload(
         store(GL_UNPACK_IMAGE_HEIGHT, 0);
         store(GL_UNPACK_SKIP_IMAGES, 0);
     }
+    if std::env::var_os("RENDERER_TRACE_PIXEL_UPLOAD").is_some() {
+        let mut unpack = [-1i32; 4];
+        if let Some(get) = driver_fn_cached::<unsafe extern "C" fn(u32, *mut i32)>("glGetIntegerv") {
+            get(GL_UNPACK_ROW_LENGTH, &mut unpack[0]);
+            get(GL_UNPACK_SKIP_ROWS, &mut unpack[1]);
+            get(GL_UNPACK_SKIP_PIXELS, &mut unpack[2]);
+            get(GL_UNPACK_ALIGNMENT, &mut unpack[3]);
+        }
+        log(&format!(
+            "[BGR_UPLOAD_DEBUG] format={:#06x} type={:#06x} source_pbo={} data={:?} driver_unpack={unpack:?} original_unpack={:?}",
+            upload.format, upload.ty, upload.source_pbo, data, upload.original_unpack
+        ));
+    }
     call(
         upload.format,
         upload.ty,
