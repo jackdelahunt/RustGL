@@ -792,9 +792,9 @@ pub(crate) fn probe_shader_target_is_es_for_test(version: &str) -> bool {
 /// The table is a hash map rather than a linear scan: this runs on every forwarded GL call,
 /// and on low-end SoCs (the Cortex-A53 cores paired with PowerVR GE8300-class GPUs) the
 /// scan of a ~200-entry vec under the mutex cost more than the draw dispatch it guarded.
-/// Keyed by the name contents (not the literal's address): the same spelling can sit at two
-/// addresses in one binary (string constants are only merged in optimized builds), and a
-/// second entry for one name would defeat the point of the cache.
+/// Keyed by the current context and name contents (not the literal's address): the same
+/// spelling can sit at two addresses in one binary (string constants are only merged in
+/// optimized builds), and a second entry for one context/name pair would defeat the cache.
 /// (The map is wrapped in an Option because `HashMap::new` is not a const fn and this is a static.)
 type DriverCache = std::collections::HashMap<(usize, &'static [u8]), usize>;
 static DRIVER_CACHE: RwLock<Option<DriverCache>> = RwLock::new(None);
@@ -5833,15 +5833,16 @@ mod tests {
         let _lock = global_test_lock();
         // The regression this guards: driver_fn used to run dlsym (plus a CString malloc)
         // on every forwarded GL call, so a draw-heavy frame paid it per draw. The cache is
-        // keyed by the name, so repeated lookups must not re-resolve. The checks are scoped
-        // to this entry: other tests fill the same cache and run in parallel.
-        fn cached(name: &[u8]) -> Option<usize> {
+        // keyed by context and name, so repeated lookups must not re-resolve. The checks are
+        // scoped to this entry: other tests fill the same cache and run in parallel.
+        fn cached(name: &'static [u8]) -> Option<usize> {
             // Scoped so the guard is released before the next lookup takes its own.
+            let key = (current_gl_context_key(), name);
             DRIVER_CACHE
                 .read()
                 .unwrap()
                 .as_ref()
-                .and_then(|cache| cache.get(name).copied())
+                .and_then(|cache| cache.get(&key).copied())
         }
         let _ = driver_fn_cached::<unsafe extern "C" fn(u32)>("glCullFace");
         let after_first = cached(b"glCullFace");
@@ -5874,11 +5875,12 @@ mod tests {
         let _lock = global_test_lock();
         driver_fn_cached::<unsafe extern "C" fn(u32)>("glCullFace");
         clear_driver_cache();
+        let key = (current_gl_context_key(), &b"glCullFace"[..]);
         let still_cached = DRIVER_CACHE
             .read()
             .unwrap()
             .as_ref()
-            .and_then(|cache| cache.get(&b"glCullFace"[..]).copied());
+            .and_then(|cache| cache.get(&key).copied());
         assert!(still_cached.is_none());
     }
 
