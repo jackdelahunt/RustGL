@@ -2029,7 +2029,6 @@ struct PixelUploadLayout {
     first_pixel: usize,
     source_span: usize,
     output_size: usize,
-    canonical_unpack: bool,
 }
 
 fn pixel_upload_layout(
@@ -2109,38 +2108,32 @@ fn pixel_upload_layout_dims(
     let source_span = first_pixel
         .checked_add((depth - 1).checked_mul(image_stride)?)?
         .checked_add(image_span)?;
-    // A too-short row length or image height makes converted rows/slices overlap. Normalize
-    // those cases to tight storage so one swizzled pixel cannot overwrite another destination.
-    let row_overlap = height > 1 && row_stride < upload_row_bytes;
-    let image_overlap = uses_images && depth > 1 && image_stride < image_span;
-    let canonical_unpack = row_overlap || image_overlap;
-    let output_size = if canonical_unpack {
-        depth.checked_mul(height)?.checked_mul(upload_row_bytes)?
-    } else {
-        source_span
-    };
+    // The source still follows the caller's complete unpack layout above, but converted
+    // bytes are always repacked tightly. Passing the caller's row length/skips through with
+    // a converted pointer makes GLES apply those offsets a second time (and can read past
+    // the compact buffer). dispatch_pixel_upload temporarily installs tight unpack state.
+    let output_size = depth.checked_mul(height)?.checked_mul(upload_row_bytes)?;
     Some(PixelUploadLayout {
         row_stride,
         image_stride,
         first_pixel,
         source_span,
         output_size,
-        canonical_unpack,
     })
 }
 
-/// Swizzles 2D BGR(A) pixels while preserving row alignment and skip offsets.
+/// Swizzles 2D BGR(A) pixels into tight rows after applying the source unpack layout.
 fn swizzle_pixel_upload_bytes(
     source: &[u8],
     width: i32,
     height: i32,
     bytes_per_pixel: usize,
     state: PixelUnpackState,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<Vec<u8>> {
     swizzle_pixel_upload_bytes_dims(source, width, height, 1, bytes_per_pixel, state, false)
 }
 
-/// Swizzles 3D BGR(A) pixels while respecting row length, image height and all unpack skips.
+/// Swizzles 3D BGR(A) pixels into tight rows/slices after applying the source unpack layout.
 fn swizzle_pixel_upload_bytes_3d(
     source: &[u8],
     width: i32,
@@ -2148,7 +2141,7 @@ fn swizzle_pixel_upload_bytes_3d(
     depth: i32,
     bytes_per_pixel: usize,
     state: PixelUnpackState,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<Vec<u8>> {
     swizzle_pixel_upload_bytes_dims(source, width, height, depth, bytes_per_pixel, state, true)
 }
 
@@ -2160,7 +2153,7 @@ fn swizzle_pixel_upload(
     bytes_per_pixel: usize,
     state: PixelUnpackState,
     uses_images: bool,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<Vec<u8>> {
     if uses_images {
         swizzle_pixel_upload_bytes_3d(source, width, height, depth, bytes_per_pixel, state)
     } else {
@@ -2176,7 +2169,7 @@ fn swizzle_pixel_upload_bytes_dims(
     bytes_per_pixel: usize,
     state: PixelUnpackState,
     uses_images: bool,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<Vec<u8>> {
     let layout = pixel_upload_layout_dims(
         width,
         height,
@@ -2203,14 +2196,10 @@ fn swizzle_pixel_upload_bytes_dims(
                 .first_pixel
                 .checked_add(image_offset)?
                 .checked_add(row.checked_mul(layout.row_stride)?)?;
-            let output_row = if layout.canonical_unpack {
-                image
-                    .checked_mul(height)?
-                    .checked_add(row)?
-                    .checked_mul(row_bytes)?
-            } else {
-                source_row
-            };
+            let output_row = image
+                .checked_mul(height)?
+                .checked_add(row)?
+                .checked_mul(row_bytes)?;
             for column in 0..width {
                 let from = source_row.checked_add(column.checked_mul(bytes_per_pixel)?)?;
                 let to = output_row.checked_add(column.checked_mul(bytes_per_pixel)?)?;
@@ -2223,17 +2212,16 @@ fn swizzle_pixel_upload_bytes_dims(
             }
         }
     }
-    Some((output, layout.canonical_unpack))
+    Some(output)
 }
 
-/// A translated pixel upload. When `data` is present the original bytes have been converted;
-/// PBO-backed conversions unbind the buffer only for the duration of the client-memory upload.
+/// A translated pixel upload. When `data` is present the source layout has been applied and
+/// the converted bytes are tightly packed; PBO-backed conversions unbind only for the upload.
 pub(crate) struct PixelUpload {
     pub(crate) format: u32,
     pub(crate) ty: u32,
     data: Option<Vec<u8>>,
     source_pbo: u32,
-    canonical_unpack: bool,
     uses_images: bool,
     original_unpack: PixelUnpackState,
 }
@@ -2278,7 +2266,6 @@ unsafe fn prepare_pixel_upload_dims(
         ty,
         data: None,
         source_pbo: 0,
-        canonical_unpack: false,
         uses_images,
         original_unpack: state,
     };
@@ -2372,7 +2359,7 @@ unsafe fn prepare_pixel_upload_dims(
         )
     };
 
-    let Some((data, canonical_unpack)) = converted else {
+    let Some(data) = converted else {
         errors().set(GL_OUT_OF_MEMORY);
         return None;
     };
@@ -2383,13 +2370,12 @@ unsafe fn prepare_pixel_upload_dims(
     };
     upload.ty = format_translate::GL_UNSIGNED_BYTE;
     upload.source_pbo = state.pixel_unpack_buffer;
-    upload.canonical_unpack = canonical_unpack;
     upload.data = Some(data);
     Some(upload)
 }
 
-/// Calls one of the GLES upload entry points with translated bytes, restoring any temporary
-/// unpack state and PBO binding before returning to the application.
+/// Calls one of the GLES upload entry points with tightly packed translated bytes, temporarily
+/// normalizing unpack state and restoring it (and any PBO binding) before returning.
 pub(crate) unsafe fn dispatch_pixel_upload(
     upload: &PixelUpload,
     original_pixels: *const c_void,
@@ -2410,45 +2396,36 @@ pub(crate) unsafe fn dispatch_pixel_upload(
     } else {
         None
     };
-    let store = if upload.canonical_unpack {
-        match driver_fn_cached::<unsafe extern "C" fn(u32, i32)>("glPixelStorei") {
-            Some(store) => Some(store),
-            None => {
-                errors().set(GL_INVALID_OPERATION);
-                return false;
-            }
-        }
-    } else {
-        None
+    let Some(store) =
+        driver_fn_cached::<unsafe extern "C" fn(u32, i32)>("glPixelStorei")
+    else {
+        errors().set(GL_INVALID_OPERATION);
+        return false;
     };
 
     if let Some(bind) = bind {
         bind(GL_PIXEL_UNPACK_BUFFER, 0);
     }
-    if let Some(store) = store {
-        store(GL_UNPACK_ROW_LENGTH, 0);
-        store(GL_UNPACK_SKIP_ROWS, 0);
-        store(GL_UNPACK_SKIP_PIXELS, 0);
-        store(GL_UNPACK_ALIGNMENT, 1);
-        if upload.uses_images {
-            store(GL_UNPACK_IMAGE_HEIGHT, 0);
-            store(GL_UNPACK_SKIP_IMAGES, 0);
-        }
+    store(GL_UNPACK_ROW_LENGTH, 0);
+    store(GL_UNPACK_SKIP_ROWS, 0);
+    store(GL_UNPACK_SKIP_PIXELS, 0);
+    store(GL_UNPACK_ALIGNMENT, 1);
+    if upload.uses_images {
+        store(GL_UNPACK_IMAGE_HEIGHT, 0);
+        store(GL_UNPACK_SKIP_IMAGES, 0);
     }
     call(
         upload.format,
         upload.ty,
         data.as_ptr() as *const c_void,
     );
-    if let Some(store) = store {
-        store(GL_UNPACK_ROW_LENGTH, upload.original_unpack.row_length);
-        store(GL_UNPACK_SKIP_ROWS, upload.original_unpack.skip_rows);
-        store(GL_UNPACK_SKIP_PIXELS, upload.original_unpack.skip_pixels);
-        store(GL_UNPACK_ALIGNMENT, upload.original_unpack.alignment);
-        if upload.uses_images {
-            store(GL_UNPACK_IMAGE_HEIGHT, upload.original_unpack.image_height);
-            store(GL_UNPACK_SKIP_IMAGES, upload.original_unpack.skip_images);
-        }
+    store(GL_UNPACK_ROW_LENGTH, upload.original_unpack.row_length);
+    store(GL_UNPACK_SKIP_ROWS, upload.original_unpack.skip_rows);
+    store(GL_UNPACK_SKIP_PIXELS, upload.original_unpack.skip_pixels);
+    store(GL_UNPACK_ALIGNMENT, upload.original_unpack.alignment);
+    if upload.uses_images {
+        store(GL_UNPACK_IMAGE_HEIGHT, upload.original_unpack.image_height);
+        store(GL_UNPACK_SKIP_IMAGES, upload.original_unpack.skip_images);
     }
     if let Some(bind) = bind {
         bind(GL_PIXEL_UNPACK_BUFFER, upload.source_pbo);
@@ -6009,9 +5986,9 @@ mod tests {
     }
 
     #[test]
-    fn bgr_upload_conversion_preserves_default_alignment_padding() {
+    fn bgr_upload_conversion_packs_default_aligned_rows_tightly() {
         let source = [1, 2, 3, 0xAA, 4, 5, 6]; // two 1-pixel rows, 4-byte alignment
-        let (converted, canonical) = swizzle_pixel_upload_bytes(
+        let converted = swizzle_pixel_upload_bytes(
             &source,
             1,
             2,
@@ -6019,18 +5996,16 @@ mod tests {
             PixelUnpackState::default(),
         )
         .expect("the aligned source covers both rows");
-        assert_eq!(converted, vec![3, 2, 1, 0, 6, 5, 4]);
-        assert!(!canonical, "the original row layout can be retained");
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4]);
     }
 
     #[test]
-    fn bgra_upload_conversion_honors_eight_byte_alignment() {
+    fn bgra_upload_conversion_packs_eight_byte_aligned_rows_tightly() {
         let state = PixelUnpackState { alignment: 8, ..PixelUnpackState::default() };
         let source = [1, 2, 3, 4, 0xAA, 0xBB, 0xCC, 0xDD, 5, 6, 7, 8];
-        let (converted, canonical) =
+        let converted =
             swizzle_pixel_upload_bytes(&source, 1, 2, 4, state).expect("valid padded rows");
-        assert_eq!(converted, vec![3, 2, 1, 4, 0, 0, 0, 0, 7, 6, 5, 8]);
-        assert!(!canonical);
+        assert_eq!(converted, vec![3, 2, 1, 4, 7, 6, 5, 8]);
     }
 
     #[test]
@@ -6044,11 +6019,9 @@ mod tests {
         let mut source = vec![0; 30];
         source[15..18].copy_from_slice(&[1, 2, 3]);
         source[27..30].copy_from_slice(&[4, 5, 6]);
-        let (converted, canonical) =
+        let converted =
             swizzle_pixel_upload_bytes(&source, 1, 2, 3, state).expect("skip span is present");
-        assert_eq!(&converted[15..18], &[3, 2, 1]);
-        assert_eq!(&converted[27..30], &[6, 5, 4]);
-        assert!(!canonical);
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4]);
     }
 
     #[test]
@@ -6059,10 +6032,9 @@ mod tests {
             ..PixelUnpackState::default()
         };
         let source = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-        let (converted, canonical) =
+        let converted =
             swizzle_pixel_upload_bytes(&source, 2, 2, 3, state).expect("overlapping rows");
         assert_eq!(converted, vec![3, 2, 1, 6, 5, 4, 6, 5, 4, 9, 8, 7]);
-        assert!(canonical, "the driver must read the converted data tightly");
     }
 
     #[test]
@@ -6086,13 +6058,9 @@ mod tests {
         source[48..51].copy_from_slice(&[4, 5, 6]);
         source[66..69].copy_from_slice(&[7, 8, 9]);
         source[75..78].copy_from_slice(&[10, 11, 12]);
-        let (converted, canonical) =
+        let converted =
             swizzle_pixel_upload_bytes_3d(&source, 1, 2, 2, 3, state).expect("covered source span");
-        assert_eq!(&converted[39..42], &[3, 2, 1]);
-        assert_eq!(&converted[48..51], &[6, 5, 4]);
-        assert_eq!(&converted[66..69], &[9, 8, 7]);
-        assert_eq!(&converted[75..78], &[12, 11, 10]);
-        assert!(!canonical);
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]);
     }
 
     #[test]
@@ -6111,7 +6079,7 @@ mod tests {
             ..PixelUnpackState::default()
         };
         let source: Vec<u8> = (1..=18).collect();
-        let (converted, canonical) =
+        let converted =
             swizzle_pixel_upload_bytes_3d(&source, 2, 2, 2, 3, state).expect("overlapping slices");
         assert_eq!(
             converted,
@@ -6120,7 +6088,6 @@ mod tests {
                 18, 17, 16,
             ]
         );
-        assert!(canonical, "overlapping slices must be copied to distinct rows");
     }
 
     #[test]

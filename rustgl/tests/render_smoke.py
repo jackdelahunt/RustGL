@@ -179,6 +179,10 @@ pixel_store(0x0CF4, 1)  # GL_UNPACK_SKIP_PIXELS
 pixel_store(0x0CF5, 1)  # GL_UNPACK_ALIGNMENT
 bgr_skipped = (C.c_ubyte * 15)(*([0] * 12 + [0, 0, 255]))
 tex_image_2d(0x0DE1, 0, 0x8058, 1, 1, 0, 0x80E0, 0x1401, bgr_skipped)
+for pname, expected in ((0x0CF2, 3), (0x0CF3, 1), (0x0CF4, 1), (0x0CF5, 1)):
+    actual = I()
+    get_i(pname, C.byref(actual))
+    assert actual.value == expected, f'BGR upload did not restore pixel-store {pname:#x}: {actual.value}'
 for pname, value in ((0x0CF2, 0), (0x0CF3, 0), (0x0CF4, 0), (0x0CF5, 4)):
     pixel_store(pname, value)
 enable(0x0DE1)
