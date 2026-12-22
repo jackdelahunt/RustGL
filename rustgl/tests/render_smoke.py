@@ -185,6 +185,18 @@ for pname, expected in ((0x0CF2, 3), (0x0CF3, 1), (0x0CF4, 1), (0x0CF5, 1)):
     assert actual.value == expected, f'BGR upload did not restore pixel-store {pname:#x}: {actual.value}'
 for pname, value in ((0x0CF2, 0), (0x0CF3, 0), (0x0CF4, 0), (0x0CF5, 4)):
     pixel_store(pname, value)
+probe_fbo = U()
+gl('glGenFramebuffers', None, I, P)(1, C.byref(probe_fbo))
+bind_framebuffer = gl('glBindFramebuffer', None, U, U)
+bind_framebuffer(0x8D40, probe_fbo.value)
+gl('glFramebufferTexture2D', None, U, U, U, U, I)(0x8D40, 0x8CE0, 0x0DE1, texture.value, 0)
+assert gl('glCheckFramebufferStatus', U, U)(0x8D40) == 0x8CD5, 'BGR upload texture FBO is incomplete'
+probe_pixel = (C.c_ubyte * 4)()
+read_pixels(0, 0, 1, 1, 0x1908, 0x1401, probe_pixel)
+no_error('BGR texture FBO probe')
+print(f'[BGR_UPLOAD_DEBUG] fbo_pixel={list(probe_pixel)}', flush=True)
+bind_framebuffer(0x8D40, 0)
+gl('glDeleteFramebuffers', None, I, P)(1, C.byref(probe_fbo))
 enable(0x0DE1)
 background()
 draw(7,0,4)
