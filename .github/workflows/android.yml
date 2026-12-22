@@ -53,11 +53,11 @@ jobs:
           lines = text.splitlines()
           # Keep the actual rustc error blocks; the end of a cargo log is often only
           # warnings, which hid the cause of a failed test build in the annotation.
-          errors = [i for i, line in enumerate(lines)
-                    if line.lstrip().startswith(("error[E", "error:"))]
+          markers = ("error[E", "error:", "FAILED", "panicked at", "failures:", "test result: FAILED")
+          interesting = [i for i, line in enumerate(lines) if any(marker in line for marker in markers)]
           selected = set()
-          for i in errors:
-              selected.update(range(max(0, i - 3), min(len(lines), i + 12)))
+          for i in interesting:
+              selected.update(range(max(0, i - 4), min(len(lines), i + 14)))
           report = "\n".join(lines[i] for i in sorted(selected)) if selected else "\n".join(lines[-3000:])
           text = report[-3000:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
           print("::error title=RustGL rendering regression::" + text)
