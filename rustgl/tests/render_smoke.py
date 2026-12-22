@@ -173,12 +173,15 @@ pixel((255,255,255,255), 'legacy disabled texture remains untextured despite bou
 # than a host address. Read the resulting texture through the same legacy draw path.
 pixel_store = gl('glPixelStorei', None, U, I)
 tex_image_2d = gl('glTexImage2D', None, U,I,I,I,I,I,U,U,P)
+no_error('before custom pixel-store state')
 pixel_store(0x0CF2, 3)  # GL_UNPACK_ROW_LENGTH
 pixel_store(0x0CF3, 1)  # GL_UNPACK_SKIP_ROWS
 pixel_store(0x0CF4, 1)  # GL_UNPACK_SKIP_PIXELS
 pixel_store(0x0CF5, 1)  # GL_UNPACK_ALIGNMENT
+no_error('set custom pixel-store state')
 bgr_skipped = (C.c_ubyte * 15)(*([0] * 12 + [0, 0, 255]))
 tex_image_2d(0x0DE1, 0, 0x8058, 1, 1, 0, 0x80E0, 0x1401, bgr_skipped)
+no_error('BGR glTexImage2D call')
 for pname, expected in ((0x0CF2, 3), (0x0CF3, 1), (0x0CF4, 1), (0x0CF5, 1)):
     actual = I()
     get_i(pname, C.byref(actual))
