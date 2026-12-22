@@ -6266,6 +6266,7 @@ mod tests {
             ..es30.clone()
         };
         let desktop42 = gles3::GlesCapabilities {
+            valid: true,
             es_major: 4,
             es_minor: 2,
             version_string: "4.2 (Core Profile) Mesa".into(),
