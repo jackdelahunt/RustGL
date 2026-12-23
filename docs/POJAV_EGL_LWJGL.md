@@ -141,10 +141,10 @@ if (Paths.get(name).isAbsolute()) {
 So the library publishes its own path. `JNI_OnLoad` runs while the launcher is loading us,
 before any LWJGL class exists — the only moment the property can still be set from in here
 — and it sets `org.lwjgl.opengl.libname` and `org.lwjgl.egl.libname` to the absolute path
-it read from `/proc/self/maps`, **unless something has already set them**. Nothing else
-about the load changes, and every step is null-checked and wrapped in `catch_unwind`: if
-any part fails, the property is left alone and the behaviour is exactly what it was before.
-`RENDERER_PUBLISH_PATH=0` turns it off.
+it read from `/proc/self/maps`, **unless something has already set them**. For Minecraft
+26.3+ it also fills `SDL_EGL_LIBRARY` and `SDL_OPENGL_LIBRARY` with that path when unset,
+so SDL3 uses the same bridge. Nothing overrides an explicit launcher choice, and
+`RENDERER_PUBLISH_PATH=0` disables both automatic path publications.
 
 If you would rather set it yourself, the launcher's own absolute path works the same way:
 

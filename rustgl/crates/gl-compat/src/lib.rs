@@ -5307,13 +5307,12 @@ pub unsafe extern "C" fn eglSwapBuffers(dpy: *mut c_void, surface: *mut c_void) 
 //     if (Paths.get(name).isAbsolute()) { return apiCreateLibrary(name); }
 //
 // so setting the org.lwjgl.opengl.libname system property to our own path makes
-// the very first attempt succeed, with no search at all. JNI_OnLoad runs while
-// the launcher is loading us - before any LWJGL class exists, which is the only
-// moment the property can still be set from in here.
+// the very first attempt succeed, with no search at all. SDL3 needs the same path
+// through SDL_EGL_LIBRARY and SDL_OPENGL_LIBRARY before its first window/context.
+// JNI_OnLoad runs while the launcher is loading us, early enough for both paths.
 //
-// Every step is null-checked and the whole thing is wrapped in catch_unwind:
-// if any of it fails, the property is simply left alone and the behaviour is
-// exactly what it was before.
+// Existing launcher choices are preserved. Every step is null-checked and wrapped
+// in catch_unwind; RENDERER_PUBLISH_PATH=0 disables both automatic path publications.
 
 const JNI_OK: i32 = 0;
 const JNI_VERSION_1_6: i32 = 0x0001_0006;
@@ -5380,9 +5379,27 @@ fn this_library_path() -> Option<String> {
     None
 }
 
+/// Points SDL3 at this renderer unless the launcher explicitly chose another GL/EGL library.
+/// SDL reads these hints before creating its first window/context; JNI_OnLoad runs while the
+/// launcher loads us, so on SDL3-capable launchers this can route the game's calls through the
+/// same bridge the plugin metadata already selected. This does not provide SDL3 itself.
+fn publish_sdl_library_hints(path: &str) {
+    for name in ["SDL_EGL_LIBRARY", "SDL_OPENGL_LIBRARY"] {
+        let configured = std::env::var_os(name)
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        if configured {
+            log(&format!("[GLBridge] publish: {name} is already set; leaving it alone"));
+            continue;
+        }
+        std::env::set_var(name, path);
+        log(&format!("[GLBridge] publish: {name} = {path}"));
+    }
+}
+
 /// Sets `org.lwjgl.opengl.libname` (and the EGL one) to our own path, unless something
 /// has already chosen a GL library.
-unsafe fn publish_library_path(vm: *mut *mut c_void) {
+unsafe fn publish_library_path(vm: *mut *mut c_void, path: &str) {
     type GetEnvFn = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_void, i32) -> i32;
     type FindClassFn = unsafe extern "C" fn(*mut *mut c_void, *const c_char) -> *mut c_void;
     type ExceptionFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut c_void;
@@ -5452,14 +5469,6 @@ unsafe fn publish_library_path(vm: *mut *mut c_void) {
         return;
     }
 
-    let path = match this_library_path() {
-        Some(path) => path,
-        None => {
-            log("[GLBridge] publish: could not work out our own path from /proc/self/maps");
-            return;
-        }
-    };
-
     for key in [c"org.lwjgl.opengl.libname", c"org.lwjgl.egl.libname"] {
         let key_str = new_string(env, key.as_ptr());
         if key_str.is_null() {
@@ -5485,7 +5494,7 @@ unsafe fn publish_library_path(vm: *mut *mut c_void) {
             delete(env, key_str);
             continue;
         }
-        let value = match std::ffi::CString::new(path.as_str()) {
+        let value = match std::ffi::CString::new(path) {
             Ok(value) => new_string(env, value.as_ptr()),
             Err(_) => std::ptr::null_mut(),
         };
@@ -5503,18 +5512,22 @@ unsafe fn publish_library_path(vm: *mut *mut c_void) {
 }
 
 /// Runs when a launcher loads this library from Java with `System.load`. Nothing here is
-/// allowed to fail the load: the worst case is that the property is not set, which is the
-/// behaviour of every build before this one.
+/// allowed to fail the load: the worst case is that no library path is published.
 #[no_mangle]
 pub extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
     if std::env::var("RENDERER_PUBLISH_PATH").as_deref() == Ok("0") {
         return JNI_VERSION_1_6;
     }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        publish_library_path(vm as *mut *mut c_void)
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(path) = this_library_path() else {
+            log("[GLBridge] publish: could not work out our own path from /proc/self/maps");
+            return;
+        };
+        publish_sdl_library_hints(&path);
+        unsafe { publish_library_path(vm as *mut *mut c_void, &path) };
     }));
     if outcome.is_err() {
-        log("[GLBridge] JNI_OnLoad: publishing the library path panicked; ignored");
+        log("[GLBridge] JNI_OnLoad: publishing SDL/LWJGL library paths panicked; ignored");
     }
     JNI_VERSION_1_6
 }
@@ -6517,6 +6530,33 @@ mod tests {
         assert_eq!(map_default_framebuffer_buffer(0, true, 0), 0); // GL_NONE
         assert_eq!(map_default_framebuffer_buffer(GL_BACK, true, 0), GL_BACK);
         assert_eq!(map_default_framebuffer_buffer(0x8CE0, true, 0), 0x8CE0); // GL_COLOR_ATTACHMENT0
+    }
+
+    #[test]
+    fn sdl_library_hints_fill_missing_values_and_preserve_launcher_overrides() {
+        let _lock = global_test_lock();
+        let previous_egl = std::env::var_os("SDL_EGL_LIBRARY");
+        let previous_gl = std::env::var_os("SDL_OPENGL_LIBRARY");
+        std::env::remove_var("SDL_EGL_LIBRARY");
+        std::env::set_var("SDL_OPENGL_LIBRARY", "/launcher/explicit/libGL.so");
+
+        publish_sdl_library_hints("/plugin/librustgl.so");
+        let egl = std::env::var_os("SDL_EGL_LIBRARY");
+        let gl = std::env::var_os("SDL_OPENGL_LIBRARY");
+
+        if let Some(value) = previous_egl {
+            std::env::set_var("SDL_EGL_LIBRARY", value);
+        } else {
+            std::env::remove_var("SDL_EGL_LIBRARY");
+        }
+        if let Some(value) = previous_gl {
+            std::env::set_var("SDL_OPENGL_LIBRARY", value);
+        } else {
+            std::env::remove_var("SDL_OPENGL_LIBRARY");
+        }
+
+        assert_eq!(egl.as_deref(), Some(std::ffi::OsStr::new("/plugin/librustgl.so")));
+        assert_eq!(gl.as_deref(), Some(std::ffi::OsStr::new("/launcher/explicit/libGL.so")));
     }
 
     #[test]

@@ -54,13 +54,15 @@ SDL_EGL_LIBRARY     = <nativeLibraryDir>/librustgl.so
 SDL_OPENGL_LIBRARY  = <nativeLibraryDir>/librustgl.so
 ```
 
-This plugin already re-exports EGL and is already installed as the EGL library by
-the v1 plugin contract (its `renderer` meta-data carries `/librustgl.so` for
-exactly that reason — a leading `/` makes every documented v1 launcher prepend
-the plugin's native library directory). The same absolute path is what the SDL3
-hints need. If SDL3 loads the system EGL instead, **this plugin is bypassed
-entirely** and the game gets an untranslated ES context: desktop GL calls will
-fail and no amount of work in this repository will show up.
+When the launcher loads this plugin through Java before SDL starts, `JNI_OnLoad`
+now discovers its absolute path and fills either hint if the launcher has not
+already set it. Explicit non-empty launcher values are preserved. This removes a
+common path-routing omission, but it does **not** provide SDL3 or its Android
+window/surface integration. If SDL3 loads the system EGL instead, **this plugin
+is bypassed entirely** and the game gets an untranslated ES context: desktop GL
+calls will fail and no amount of work in this repository will show up. A
+launcher that initializes SDL before loading the renderer must set both hints
+itself before creating the first window/context.
 
 ## What this plugin now does for an SDL3 launcher
 
@@ -119,8 +121,9 @@ issues and pull requests, not from testing each launcher.
 
 1. Provide SDL3 for Android (real SDL3 or a hook), wired to your surface and
    input, with JNI/VM isolation as needed.
-2. Set `SDL_EGL_LIBRARY` and `SDL_OPENGL_LIBRARY` to the absolute path of
-   `librustgl.so` **before** the first window or context.
+2. Ensure `SDL_EGL_LIBRARY` and `SDL_OPENGL_LIBRARY` point to the absolute path of
+   `librustgl.so` **before** the first window or context. This plugin fills unset hints
+   during `JNI_OnLoad` when loaded early enough; otherwise the launcher must set them.
 3. Ask for an ES context (`SDL_GL_CONTEXT_PROFILE_MASK` = ES, version 3.x).
    If you cannot, this layer will normalise a desktop-GL request for you — but
    asking correctly is better, and it is what your existing GLFW stub already
