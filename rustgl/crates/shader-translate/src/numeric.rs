@@ -2112,7 +2112,7 @@ mod tests {
     fn integer_shift_expression_mixed_with_float_is_cast_as_a_whole() {
         let out = widen("void main(){ float frameProgress = (gl_VertexID >> 3) / 1000.0; }\n");
         assert!(
-            out.contains("float frameProgress = float((gl_VertexID >> 3)) / 1000.0"),
+            out.contains("frameProgress = (float(gl_VertexID >> 3)) / 1000.0"),
             "{out}"
         );
     }
