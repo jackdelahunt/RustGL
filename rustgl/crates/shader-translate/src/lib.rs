@@ -1050,8 +1050,30 @@ impl OutputArray {
     }
 
     /// Name of the scalar output taking over element `flat`.
+    ///
+    /// Some Mojang-generated output identifiers start with `_` (for example
+    /// `_frag_output_00`). Concatenating those after `rustgl_out_` made `__` inside the
+    /// generated identifier, which Mesa rejects. Collapse identifier underscores here; the
+    /// collision check below leaves the source untouched if two original names sanitize to
+    /// the same generated name.
     fn out_name(&self, flat: usize) -> String {
-        format!("rustgl_out_{}_{}", self.name, flat)
+        let mut stem = String::new();
+        let mut previous_was_underscore = false;
+        for ch in self.name.trim_matches('_').chars() {
+            if ch == '_' {
+                if !previous_was_underscore {
+                    stem.push(ch);
+                }
+                previous_was_underscore = true;
+            } else {
+                stem.push(ch);
+                previous_was_underscore = false;
+            }
+        }
+        if stem.is_empty() {
+            stem = format!("array_{}", self.line);
+        }
+        format!("rustgl_out_{}_{}", stem, flat)
     }
 
     /// Subscript and location of element `flat`. OpenGL numbers the elements of an output
@@ -1401,9 +1423,14 @@ fn legalize_output_arrays(src: &str) -> Cow<'_, str> {
         return Cow::Borrowed(src);
     }
     // A generated name that already means something would silently change what the shader
-    // says, so this shader is left alone instead.
+    // says, so this shader is left alone instead. Sanitization can also make two distinct
+    // source names identical; do not emit duplicate outputs in that case either.
+    let mut generated_names = HashSet::new();
     let collides = arrays.iter().any(|array| {
-        (0..array.elements()).any(|flat| contains_identifier(src, &array.out_name(flat)))
+        (0..array.elements()).any(|flat| {
+            let name = array.out_name(flat);
+            contains_identifier(src, &name) || !generated_names.insert(name)
+        })
     });
     if collides {
         return Cow::Borrowed(src);

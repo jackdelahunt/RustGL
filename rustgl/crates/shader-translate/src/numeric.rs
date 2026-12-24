@@ -118,13 +118,52 @@ enum Ty {
     IntVector(usize),
 }
 
+/// Numeric type constructors share their spelling with the corresponding declaration types.
+fn numeric_type(name: &str) -> Option<Ty> {
+    if FLOAT_TYPES.contains(&name) {
+        Some(Ty::Float)
+    } else if INT_SCALAR_TYPES.contains(&name) {
+        Some(Ty::IntScalar)
+    } else {
+        INT_VECTOR_TYPES
+            .iter()
+            .find(|(ty, _)| *ty == name)
+            .map(|(_, components)| Ty::IntVector(*components))
+    }
+}
+
 impl Declared {
     /// Whether any part of `text` is known to be a floating-point value.
     fn holds_float(&self, text: &str) -> bool {
-        tokenize(text).iter().any(|t| match t.kind {
+        let toks = tokenize(text);
+        if let Some(first) = toks.first().filter(|t| t.kind == Kind::Ident) {
+            if toks.get(1).is_some_and(|t| t.is_punct('(')) {
+                // An explicit constructor determines the expression's type even when its
+                // argument contains values of another type. In particular, `int(f)` is an
+                // integer clamp argument, not evidence that `clamp(int(f), 0, 1)` is a float
+                // call. Only accept the result type when the constructor and its access chain
+                // make up this whole operand; `int(f) + 0.5` is still a floating expression.
+                if let Some(ty) = numeric_type(first.text) {
+                    if !matches!(selection(&toks), Selection::NotAChain) {
+                        return ty == Ty::Float;
+                    }
+                }
+                // User-declared integer-returning functions have the same property: their
+                // argument types do not determine the result type of the call.
+                if self.int_funcs.contains_key(first.text)
+                    && !matches!(selection(&toks), Selection::NotAChain)
+                {
+                    return false;
+                }
+            }
+        }
+        toks.iter().any(|t| match t.kind {
             Kind::Ident => {
                 self.floats.contains(t.text) || FLOAT_BUILTINS.contains(&t.text)
             }
+            // Comments are opaque tokens too, but punctuation inside a comment must not make
+            // an otherwise-integer expression look floating point.
+            Kind::OpaqueLit if t.text.starts_with("//") || t.text.starts_with("/*") => false,
             // A float literal anywhere makes the expression floating point, which is what
             // `a * 2.0` means; the same expression with `a` an integer is not, and this pass
             // only ever reads the token, never rewrites it.
@@ -545,14 +584,13 @@ fn collect_declared<'a>(src: &'a str) -> Declared {
             if tok.kind != Kind::Ident {
                 continue;
             }
-            let ty = if FLOAT_TYPES.contains(&tok.text) {
-                Some(Ty::Float)
-            } else if INT_SCALAR_TYPES.contains(&tok.text) {
-                Some(Ty::IntScalar)
-            } else {
-                INT_VECTOR_TYPES.iter().find(|(t, _)| *t == tok.text).map(|(_, n)| Ty::IntVector(*n))
-            };
-            let Some(ty) = ty else { continue };
+            let Some(ty) = numeric_type(tok.text) else { continue };
+            // `int(value)` and `ivec2(value)` are constructors, not declarations of a variable
+            // named `value`. Treating the constructor argument as a declaration can conflict
+            // with its real type later in this flat collector, hiding floats used by `clamp`.
+            if toks.get(index + 1).is_some_and(|t| t.is_punct('(')) {
+                continue;
+            }
             // The token after the type must be a name: `floatx` and a bare `vec3` are not
             // declarations. Pointer stars (`float *x`) are stepped over.
             let mut next = index + 1;
@@ -1191,6 +1229,42 @@ mod tests {
     fn int_literal_as_float_argument_is_widened() {
         let out = widen("in vec4 mc_Entity;\nfloat f(){ return mod(max(mc_Entity.x - 10000.0, 0), 10000); }\n");
         assert!(out.contains("max(mc_Entity.x - 10000.0, 0.0)"), "{out}");
+    }
+
+    #[test]
+    fn integer_clamp_with_a_float_to_int_cast_stays_integer() {
+        let out = widen(
+            "uniform float alpha;\nfloat scaled = alpha * 255;\n\
+             int alphaByte = clamp(int(alpha * 255.0), 0, 255);\n",
+        );
+        assert!(out.contains("scaled = alpha * 255.0;"), "{out}");
+        assert!(
+            out.contains("clamp(int(alpha * 255.0), 0, 255)"),
+            "integer clamp bounds were widened to float: {out}"
+        );
+    }
+
+    #[test]
+    fn integer_returning_call_does_not_make_clamp_float() {
+        let out = widen(
+            "uniform float alpha;\nint quantize(float value) { return int(value); }\n\
+             int alphaByte = clamp(quantize(alpha), 0, 255);\n",
+        );
+        assert!(
+            out.contains("clamp(quantize(alpha), 0, 255)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn explicit_float_constructor_selects_float_clamp_overload() {
+        let out = widen(
+            "uniform int texel;\nfloat normalized = clamp(float(texel), 0, 1);\n",
+        );
+        assert!(
+            out.contains("clamp(float(texel), 0.0, 1.0)"),
+            "{out}"
+        );
     }
 
     #[test]

@@ -40,6 +40,21 @@ GL 4.x compute extensions or every desktop compute feature exist on every mobile
 The GLES smoke test compiles a desktop GLSL 4.30 workgroup/SSBO fixture on Mesa GLES 3.2 and
 3.1; Mali, Adreno and PowerVR device validation is still required.
 
+## Integer `clamp` and explicit casts
+
+The numeric compatibility pass must preserve the type chosen by an explicit constructor. For
+example, `clamp(int(alpha * 255.0), 0, 255)` is an integer clamp even though the expression
+inside `int(...)` is floating point; its bounds must stay integers. Conversely,
+`clamp(float(channel), 0, 1)` is a float clamp and its integer literals must widen to floats
+for GLSL ES. The translator now treats numeric constructors and known integer-returning calls
+as type boundaries, and no longer mistakes an integer constructor argument for a declaration
+of that argument's name.
+
+The provided renderer log reports repeated `clamp` overload and float-to-int assignment errors,
+but contains no shader source or translated dump to identify the exact expression. Regression
+tests pin both integer- and float-clamp cases; if the device still reports these errors after
+this fix, capture the failing shader pair using `RENDERER_DUMP_SHADER_DIR` below.
+
 ## Output arrays indexed at run time — fixed
 
 26.3's OIT (order-independent transparency) shader declares its coefficient attachments as one
@@ -75,6 +90,10 @@ layout(location = 1) out vec4 rustgl_out_coeff_1;   // holding the locations the
 // at the end of main(), and before any early return:
 rustgl_out_coeff_0 = coeff[0][0]; rustgl_out_coeff_1 = coeff[0][1]; ...
 ```
+
+Generated names sanitize leading and repeated underscores in the original output identifier.
+Some 26.3 shader names begin with `_`; concatenating that name directly after `rustgl_out_`
+would produce a GLSL ES-invalid identifier containing `__`.
 
 A run-time index into an ordinary array is legal in GLSL ES, and every write to an output now
 carries a constant index, which is exactly what the driver could not prove before. Locations
@@ -131,13 +150,14 @@ if you suspect the driver is being asked for more than it has.
 ## Verification
 
 The GLES smoke test in CI compiles every shader fixture on a real driver (Mesa, surfaceless
-EGL). The three 26.3 fixtures are:
+EGL). The four 26.3 fixtures are:
 
 | Fixture | Shape | Expected |
 | --- | --- | --- |
 | `OIT_ADD_TRANSMITTANCE_FSH_26_3` | array of arrays, run-time index | rewritten, compiles |
 | `OIT_ARRAY_OF_ARRAYS_FSH_26_3` | array of arrays, constant index | rewritten, compiles |
 | `OIT_CONSTANT_INDEX_FSH_26_3` | one dimension, constant index | untouched, compiles |
+| `OIT_UNDERSCORE_OUTPUT_FSH_26_3` | array of arrays, leading-underscore name | legalized with a valid scalar identifier |
 
 That is a driver compiling the rewritten output, not a text assertion. It is one driver, on one
 implementation of GLSL ES; Adreno and Mali enforce the same rules with different words, and the

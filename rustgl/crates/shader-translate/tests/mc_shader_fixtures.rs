@@ -1053,6 +1053,17 @@ void main() {
 }
 "#;
 
+/// Mojang's generated output names can begin with an underscore. The legalized scalar names
+/// must not inherit a leading underscore after the `rustgl_out_` prefix: Mesa rejects `__`.
+const OIT_UNDERSCORE_OUTPUT_FSH_26_3: &str = r#"#version 450 core
+layout(location = 0) out vec4 _frag_output_00[2][2];
+uniform int attachmentIndex;
+
+void main() {
+    _frag_output_00[attachmentIndex][1] = vec4(1.0);
+}
+"#;
+
 #[test]
 fn mc_26_3_output_array_indexed_at_run_time_becomes_scalar_outputs() {
     let out = assert_ok(OIT_ADD_TRANSMITTANCE_FSH_26_3);
@@ -1099,6 +1110,20 @@ fn mc_26_3_output_array_indexed_at_run_time_becomes_scalar_outputs() {
         .rfind("rustgl_out_coeff_0 = coeff[0][0];")
         .unwrap_or_else(|| panic!("the normal exit must flush outputs: {out}"));
     assert!(early_return < write && write < final_flush, "flush order is wrong: {out}");
+}
+
+#[test]
+fn mc_26_3_leading_underscore_output_gets_a_valid_scalar_identifier() {
+    let out = assert_ok(OIT_UNDERSCORE_OUTPUT_FSH_26_3);
+    assert!(
+        out.contains("layout(location = 0) out vec4 rustgl_out_frag_output_00_0;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("rustgl_out_frag_output_00_0 = _frag_output_00[0][0];"),
+        "{out}"
+    );
+    assert!(!out.contains("rustgl_out__"), "generated output has consecutive underscores: {out}");
 }
 
 #[test]
