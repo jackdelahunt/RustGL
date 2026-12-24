@@ -48,7 +48,16 @@ inside `int(...)` is floating point; its bounds must stay integers. Conversely,
 `clamp(float(channel), 0, 1)` is a float clamp and its integer literals must widen to floats
 for GLSL ES. The translator now treats numeric constructors and known integer-returning calls
 as type boundaries, and no longer mistakes an integer constructor argument for a declaration
-of that argument's name.
+of that argument's name. The translator now analyzes complete expressions instead of individual
+lines, so multiline calls, nested operands, integer-returning functions and conditional branches
+can be retargeted without widening integer arguments buried inside unrelated calls. When an
+integer expression is required in a float context, it emits a value-preserving float/vector cast;
+when only integer literals need promotion, it keeps them as readable floating-point literals.
+
+Integer `mod` calls are rewritten to a collision-free generated helper because GLES has no
+integer `mod` overload. The helper preserves signed floored-remainder behavior and uses only
+integer arithmetic; its ES 1.00 form avoids unsigned types and the integer remainder operator,
+while ES 3.00 can include unsigned overloads. Float `mod` calls stay on the driver builtin.
 
 The provided renderer log reports repeated `clamp` overload and float-to-int assignment errors,
 but contains no shader source or translated dump to identify the exact expression. Regression

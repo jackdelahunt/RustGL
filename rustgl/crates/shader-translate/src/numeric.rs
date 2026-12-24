@@ -92,30 +92,66 @@ impl<'a> Tok<'a> {
     }
 }
 
-/// What the declared types in a shader tell us about its identifiers.
-#[derive(Default)]
-struct Declared {
-    /// Names whose declared type is known and unambiguous, split by kind so the rewrites can
-    /// pick the right conversion. A name that appears with two different types anywhere in the
-    /// shader -- `uint pos` in one function, `vec2 pos` in another -- is deliberately absent from
-    /// all three: this pass reads declarations flat and has no scope information, so the honest
-    /// answer for such a name is that its type is unknown.
-    floats: HashSet<String>,
-    int_scalars: HashSet<String>,
-    /// Integer vectors by name, with their component count, so a vector can be converted with
-    /// the matching `vecN(...)` rather than `float(...)`.
-    int_vectors: HashMap<String, usize>,
-    /// Functions returning an integer, so `unpack(a) * 2.0` can be converted too. A call is
-    /// retyped only from its own return type -- never by retyping the name in place.
-    int_funcs: HashMap<String, Option<usize>>,
-}
-
-/// The declared type of a variable, as far as this pass cares about it.
-#[derive(Clone, Copy, PartialEq)]
+/// The numeric type of a value, reduced to the distinctions this pass needs. Float vectors
+/// and matrices share one category; integer vectors retain their width for component-wise casts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ty {
     Float,
     IntScalar,
+    UIntScalar,
     IntVector(usize),
+    UIntVector(usize),
+    Bool,
+}
+
+/// A declared variable or expression type, including any remaining array dimensions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExprType {
+    ty: Ty,
+    array_depth: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SamplerInfo {
+    texel_type: Ty,
+    size_components: usize,
+}
+
+impl ExprType {
+    fn scalar(ty: Ty) -> Self {
+        Self { ty, array_depth: 0 }
+    }
+
+    fn is_float(self) -> bool {
+        self.array_depth == 0 && self.ty == Ty::Float
+    }
+
+    fn integer_cast(self) -> Option<Edit> {
+        if self.array_depth != 0 {
+            return None;
+        }
+        match self.ty {
+            Ty::IntScalar | Ty::UIntScalar => Some(Edit::FloatCast),
+            Ty::IntVector(n) | Ty::UIntVector(n) => Some(Edit::VectorCast(n)),
+            Ty::Float | Ty::Bool => None,
+        }
+    }
+}
+
+/// What the declared types in a shader tell us about its identifiers.
+#[derive(Default)]
+struct Declared {
+    /// Names whose declarations agree everywhere in the shader. This collection is deliberately
+    /// scope-conservative: if a name is declared with conflicting types in different functions,
+    /// it is omitted rather than guessed from a flat scan.
+    variables: HashMap<String, ExprType>,
+    /// Sampler declarations determine whether texture lookups return float, signed-int, or
+    /// unsigned-int vectors, and how many components `textureSize` returns.
+    samplers: HashMap<String, SamplerInfo>,
+    /// A user function is usable for inference only when every declaration/overload with that
+    /// name has the same numeric return type. Different overload return types are ambiguous
+    /// without full overload resolution and therefore stay unknown.
+    function_returns: HashMap<String, Option<Ty>>,
 }
 
 /// Numeric type constructors share their spelling with the corresponding declaration types.
@@ -123,188 +159,71 @@ fn numeric_type(name: &str) -> Option<Ty> {
     if FLOAT_TYPES.contains(&name) {
         Some(Ty::Float)
     } else if INT_SCALAR_TYPES.contains(&name) {
-        Some(Ty::IntScalar)
+        Some(if name == "uint" { Ty::UIntScalar } else { Ty::IntScalar })
     } else {
         INT_VECTOR_TYPES
             .iter()
             .find(|(ty, _)| *ty == name)
-            .map(|(_, components)| Ty::IntVector(*components))
+            .map(|(_, components)| {
+                if name.starts_with('u') {
+                    Ty::UIntVector(*components)
+                } else {
+                    Ty::IntVector(*components)
+                }
+            })
     }
 }
 
+fn sampler_info(name: &str) -> Option<SamplerInfo> {
+    let (suffix, texel_type) = if let Some(suffix) = name.strip_prefix("isampler") {
+        (suffix, Ty::IntVector(4))
+    } else if let Some(suffix) = name.strip_prefix("usampler") {
+        (suffix, Ty::UIntVector(4))
+    } else if let Some(suffix) = name.strip_prefix("sampler") {
+        (suffix, Ty::Float)
+    } else {
+        return None;
+    };
+    let size_components = if suffix.contains("Buffer") {
+        0
+    } else if suffix.contains("CubeArray") || suffix.contains("2DArray") || suffix.contains("2DMSArray") {
+        3
+    } else if suffix.contains("1DArray") {
+        2
+    } else if suffix.starts_with("1D") {
+        1
+    } else if suffix.starts_with("3D") {
+        3
+    } else if suffix.starts_with("2D") || suffix.starts_with("Cube") || suffix.starts_with("Rect") {
+        2
+    } else {
+        return None;
+    };
+    Some(SamplerInfo { texel_type, size_components })
+}
+
 impl Declared {
-    /// Whether any part of `text` is known to be a floating-point value.
+    fn infer_text(&self, text: &str) -> Option<ExprType> {
+        let code = mask_source_for_analysis(text);
+        infer_tokens(self, &tokenize(&code))
+    }
+
+    /// Whether the expression itself is known to have a floating-point type. This intentionally
+    /// does not mean "contains a float somewhere": `quantize(alpha) + 1` is still an integer
+    /// expression even though the integer-returning function takes a float argument.
     fn holds_float(&self, text: &str) -> bool {
-        let toks = tokenize(text);
-        if let Some(first) = toks.first().filter(|t| t.kind == Kind::Ident) {
-            if toks.get(1).is_some_and(|t| t.is_punct('(')) {
-                // An explicit constructor determines the expression's type even when its
-                // argument contains values of another type. In particular, `int(f)` is an
-                // integer clamp argument, not evidence that `clamp(int(f), 0, 1)` is a float
-                // call. Only accept the result type when the constructor and its access chain
-                // make up this whole operand; `int(f) + 0.5` is still a floating expression.
-                if let Some(ty) = numeric_type(first.text) {
-                    if !matches!(selection(&toks), Selection::NotAChain) {
-                        return ty == Ty::Float;
-                    }
-                }
-                // User-declared integer-returning functions have the same property: their
-                // argument types do not determine the result type of the call.
-                if self.int_funcs.contains_key(first.text)
-                    && !matches!(selection(&toks), Selection::NotAChain)
-                {
-                    return false;
-                }
-            }
-        }
-        toks.iter().any(|t| match t.kind {
-            Kind::Ident => {
-                self.floats.contains(t.text) || FLOAT_BUILTINS.contains(&t.text)
-            }
-            // Comments are opaque tokens too, but punctuation inside a comment must not make
-            // an otherwise-integer expression look floating point.
-            Kind::OpaqueLit if t.text.starts_with("//") || t.text.starts_with("/*") => false,
-            // A float literal anywhere makes the expression floating point, which is what
-            // `a * 2.0` means; the same expression with `a` an integer is not, and this pass
-            // only ever reads the token, never rewrites it.
-            Kind::OpaqueLit => t.text.contains('.'),
-            _ => false,
-        })
+        self.infer_text(text).is_some_and(ExprType::is_float)
     }
 
-    /// Whether `text` is a single identifier declared as a float.
+    /// Whether an assignment target is known to be float-typed, including vector components and
+    /// array elements such as `color.r` and `weights[i]`.
     fn is_float_name(&self, text: &str) -> bool {
-        let t = text.trim();
-        self.is_single_ident(text) && (self.floats.contains(t) || FLOAT_BUILTINS.contains(&t))
+        self.holds_float(text)
     }
 
-    /// How an integer-typed expression has to be converted to become a float.
-    ///
-    /// `float(...)` only accepts a *scalar*: `float(ivec2Value)` is a conversion of the first
-    /// component, not a componentwise one, and glslang rejects it where a vec2 is expected. So
-    /// the two cases are distinguished here and an integer vector is converted with the matching
-    /// `vecN(...)`. A single component selected out of an integer vector (`uv.y`, `uv[0]`) *is*
-    /// a scalar and converts with `float(...)`.
+    /// Convert an integer expression to its corresponding float scalar/vector type.
     fn retype_of(&self, text: &str) -> Option<Edit> {
-        let toks = tokenize(text);
-        let first = *toks.first()?;
-        if first.kind != Kind::Ident {
-            return None;
-        }
-        if self.int_scalars.contains(first.text) {
-            // A bare name only. Anything chained onto a scalar -- a call, a component -- has an
-            // unknown result type, and guessing at it is worse than leaving it alone.
-            return (toks.len() == 1).then_some(Edit::FloatCast);
-        }
-        // A call: `unpack(data) * VERTEX_SCALE`. The result type is the function's return type,
-        // and the conversion wraps the whole call rather than the name inside it.
-        if toks.get(1).is_some_and(|t| t.is_punct('(')) {
-            let close = matching_forward(&toks, 1, '(', ')')?;
-            if close != toks.len() - 1 {
-                return None;
-            }
-            return match *self.int_funcs.get(first.text)? {
-                None => Some(Edit::FloatCast),
-                Some(components) => Some(Edit::VectorCast(components)),
-            };
-        }
-        let components = *self.int_vectors.get(first.text)?;
-        match selection(&toks) {
-            Selection::Whole => Some(Edit::VectorCast(components)),
-            // `.y` / `[1]`: one component out of the vector, so a scalar.
-            Selection::Width(1) => Some(Edit::FloatCast),
-            // `.xy` or a longer chain: a differently-sized vector, or an operator. Either way
-            // retyping it is not this pass's business.
-            Selection::Width(_) | Selection::NotAChain => None,
-        }
-    }
-
-    fn is_single_ident(&self, text: &str) -> bool {
-        let t = text.trim();
-        !t.is_empty() && !t.contains(|c: char| !(c.is_alphanumeric() || c == '_'))
-    }
-
-    /// Whether `text` is an expression made only of integer literals, integer variables, and
-    /// integer operators -- e.g. `power`, `-power`, `COEFF_COUNT - 1`. Such an expression passed
-    /// to a float function needs an explicit `float(...)` cast in ES.
-    fn is_int_expr(&self, text: &str) -> bool {
-        let toks = tokenize(text);
-        if toks.is_empty() {
-            return false;
-        }
-        for (index, t) in toks.iter().enumerate() {
-            match t.kind {
-                Kind::IntLit => {}
-                Kind::OpaqueLit => return false,
-                Kind::Ident => {
-                    if self.floats.contains(t.text)
-                        || FLOAT_BUILTINS.contains(&t.text)
-                        || is_builtin_float_call(t.text)
-                    {
-                        return false;
-                    }
-                    if !(self.int_scalars.contains(t.text)
-                        || self.int_vectors.contains_key(t.text)
-                        || self.int_funcs.contains_key(t.text))
-                    {
-                        return false;
-                    }
-                }
-                Kind::Punct => {
-                    if !matches!(t.text, "(" | ")" | "?" | ":" | "," | "-" | "+" | "*" | "%" | "&" | "|" | "^" | "~" | "<<" | ">>" | "&&" | "||" | "<" | ">" | "<=" | ">=" | "==" | "!=") {
-                        return false;
-                    }
-                    if t.text == "(" && index > 0 && toks[index - 1].kind == Kind::Ident {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Whether `text` is an expression made only of integer literals and boolean values --
-    /// `1`, `-1`, `(isRightHanded ? 1 : -1)`. Widening every literal in one of these makes it
-    /// floating point without changing any value, which is how a parenthesised integer operand
-    /// next to a float gets fixed. Anything with a variable, a call or a mixed operator in it
-    /// is rejected, because there is no way to retype it safely.
-    fn is_pure_int_expr(&self, text: &str) -> bool {
-        let toks = tokenize(text);
-        if toks.is_empty() {
-            return false;
-        }
-        for (index, t) in toks.iter().enumerate() {
-            match t.kind {
-                Kind::IntLit => {}
-                Kind::OpaqueLit => return false,
-                Kind::Ident => {
-                    // `bool` locals are integers in the ternary sense but not in the numeric one;
-                    // anything this pass declared as float or int disqualifies the expression.
-                    if self.floats.contains(t.text)
-                        || self.int_scalars.contains(t.text)
-                        || self.int_vectors.contains_key(t.text)
-                        || self.int_funcs.contains_key(t.text)
-                        || FLOAT_BUILTINS.contains(&t.text)
-                        || is_builtin_float_call(t.text)
-                    {
-                        return false;
-                    }
-                }
-                Kind::Punct => {
-                    if !matches!(t.text, "(" | ")" | "?" | ":" | "," | "-" | "+" | "*" | "&&" | "||" | "<" | ">" | "<=" | ">=" | "==" | "!=") {
-                        return false;
-                    }
-                    // A `(` that follows an identifier is a call. Widening the literals *inside* it
-                    // would retype that function's arguments, which may well be integer
-                    // parameters: `GetHandItem(50)` is an int call, not an int expression whose
-                    // 50 should become 50.0.
-                    if t.text == "(" && index > 0 && toks[index - 1].kind == Kind::Ident {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.infer_text(text)?.integer_cast()
     }
 }
 
@@ -333,6 +252,8 @@ fn is_builtin_float_call(name: &str) -> bool {
             | "sqrt"
             | "inversesqrt"
             | "fract"
+            | "abs"
+            | "sign"
             | "mod"
             | "min"
             | "max"
@@ -344,7 +265,19 @@ fn is_builtin_float_call(name: &str) -> bool {
             | "trunc"
             | "round"
             | "ceil"
+            | "normalize"
             | "reflect"
+            | "refract"
+            | "faceforward"
+            | "cross"
+            | "matrixCompMult"
+            | "transpose"
+            | "inverse"
+            | "outerProduct"
+            | "dFdx"
+            | "dFdy"
+            | "fwidth"
+            | "fma"
     )
 }
 
@@ -374,13 +307,529 @@ fn is_float_only_builtin_call(name: &str) -> bool {
             | "sqrt"
             | "inversesqrt"
             | "fract"
+            | "mix"
+            | "step"
             | "smoothstep"
             | "floor"
             | "trunc"
             | "round"
             | "ceil"
+            | "normalize"
             | "reflect"
+            | "refract"
+            | "faceforward"
+            | "cross"
+            | "matrixCompMult"
+            | "transpose"
+            | "inverse"
+            | "outerProduct"
+            | "dFdx"
+            | "dFdy"
+            | "fwidth"
+            | "fma"
     )
+}
+
+/// Mask comments and preprocessor directives without changing byte offsets. The numeric pass
+/// does not rewrite macro bodies, and neither punctuation nor declarations inside comments may
+/// influence its type inference.
+fn mask_source_for_analysis(src: &str) -> String {
+    let original = src.as_bytes();
+    let mut bytes = original.to_vec();
+    let mut i = 0usize;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        if in_block_comment {
+            if bytes[i..].starts_with(b"*/") {
+                bytes[i] = b' ';
+                bytes[i + 1] = b' ';
+                i += 2;
+                in_block_comment = false;
+            } else if matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            } else {
+                bytes[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                bytes[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            bytes[i] = b' ';
+            bytes[i + 1] = b' ';
+            i += 2;
+            in_block_comment = true;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut line_start = 0usize;
+    let mut continued_directive = false;
+    while line_start < bytes.len() {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let mut first = line_start;
+        while first < content_end && matches!(bytes[first], b' ' | b'\t' | b'\r') {
+            first += 1;
+        }
+        let is_directive = continued_directive || (first < content_end && bytes[first] == b'#');
+        let mut last = content_end;
+        while last > line_start && matches!(original[last - 1], b' ' | b'\t') {
+            last -= 1;
+        }
+        let continues = is_directive && last > line_start && original[last - 1] == b'\\';
+        if is_directive {
+            for byte in &mut bytes[line_start..content_end] {
+                *byte = b' ';
+            }
+        }
+        continued_directive = continues;
+        line_start = if line_end < bytes.len() { line_end + 1 } else { bytes.len() };
+    }
+    String::from_utf8(bytes).expect("masking comments preserves UTF-8")
+}
+
+fn literal_type(tok: &Tok<'_>) -> Option<Ty> {
+    if tok.kind == Kind::IntLit {
+        return Some(Ty::IntScalar);
+    }
+    if tok.kind != Kind::OpaqueLit {
+        return None;
+    }
+    let lower = tok.text.to_ascii_lowercase();
+    if lower.starts_with("0x") {
+        return Some(if lower.ends_with('u') { Ty::UIntScalar } else { Ty::IntScalar });
+    }
+    if lower.ends_with('u') {
+        return Some(Ty::UIntScalar);
+    }
+    if lower.ends_with('l') {
+        return Some(Ty::IntScalar);
+    }
+    if lower.contains('.') || lower.contains('e') || lower.ends_with('f') {
+        Some(Ty::Float)
+    } else {
+        None
+    }
+}
+
+fn is_integer_type(ty: Ty) -> bool {
+    matches!(ty, Ty::IntScalar | Ty::UIntScalar | Ty::IntVector(_) | Ty::UIntVector(_))
+}
+
+fn compatible_integer_types(left: Ty, right: Ty) -> Option<Ty> {
+    match (left, right) {
+        (Ty::IntScalar, Ty::IntScalar) => Some(Ty::IntScalar),
+        (Ty::UIntScalar, Ty::UIntScalar) => Some(Ty::UIntScalar),
+        (Ty::IntVector(a), Ty::IntVector(b)) if a == b => Some(Ty::IntVector(a)),
+        (Ty::UIntVector(a), Ty::UIntVector(b)) if a == b => Some(Ty::UIntVector(a)),
+        (Ty::IntVector(n), Ty::IntScalar) | (Ty::IntScalar, Ty::IntVector(n)) => {
+            Some(Ty::IntVector(n))
+        }
+        (Ty::UIntVector(n), Ty::UIntScalar) | (Ty::UIntScalar, Ty::UIntVector(n)) => {
+            Some(Ty::UIntVector(n))
+        }
+        _ => None,
+    }
+}
+
+fn common_numeric_type(left: ExprType, right: ExprType) -> Option<ExprType> {
+    if left.array_depth != 0 || right.array_depth != 0 {
+        return None;
+    }
+    let ty = match (left.ty, right.ty) {
+        (Ty::Float, other) if is_integer_type(other) || other == Ty::Float => Ty::Float,
+        (other, Ty::Float) if is_integer_type(other) => Ty::Float,
+        (a, b) => compatible_integer_types(a, b)?,
+    };
+    Some(ExprType::scalar(ty))
+}
+
+fn is_unary_operator_at(toks: &[Tok<'_>], index: usize) -> bool {
+    let Some(tok) = toks.get(index) else { return false };
+    if !matches!(tok.text, "+" | "-" | "!" | "~" | "++" | "--") {
+        return false;
+    }
+    if index == 0 {
+        return true;
+    }
+    let previous = toks[index - 1];
+    previous.kind == Kind::Punct
+        && matches!(
+            previous.text,
+            "(" | "[" | "{" | "," | "?" | ":" | "=" | "+=" | "-=" | "*=" | "/="
+                | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "+" | "-" | "*" | "/"
+                | "%" | "&" | "|" | "^" | "~" | "!" | "&&" | "||" | "==" | "!="
+                | "<" | ">" | "<=" | ">=" | "<<" | ">>"
+        )
+}
+
+fn top_level_operator(toks: &[Tok<'_>], operators: &[&str]) -> Option<usize> {
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    let mut found = None;
+    for (index, tok) in toks.iter().enumerate() {
+        if parens == 0 && brackets == 0 && braces == 0
+            && operators.contains(&tok.text)
+            && !is_unary_operator_at(toks, index)
+        {
+            found = Some(index);
+        }
+        if tok.is_punct('(') { parens += 1; }
+        if tok.is_punct(')') { parens = parens.saturating_sub(1); }
+        if tok.is_punct('[') { brackets += 1; }
+        if tok.is_punct(']') { brackets = brackets.saturating_sub(1); }
+        if tok.is_punct('{') { braces += 1; }
+        if tok.is_punct('}') { braces = braces.saturating_sub(1); }
+    }
+    found
+}
+
+fn top_level_question(toks: &[Tok<'_>]) -> Option<usize> {
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    for (index, tok) in toks.iter().enumerate() {
+        if parens == 0 && brackets == 0 && braces == 0 && tok.is_punct('?') {
+            return Some(index);
+        }
+        if tok.is_punct('(') { parens += 1; }
+        if tok.is_punct(')') { parens = parens.saturating_sub(1); }
+        if tok.is_punct('[') { brackets += 1; }
+        if tok.is_punct(']') { brackets = brackets.saturating_sub(1); }
+        if tok.is_punct('{') { braces += 1; }
+        if tok.is_punct('}') { braces = braces.saturating_sub(1); }
+    }
+    None
+}
+
+fn matching_ternary_colon(toks: &[Tok<'_>], question: usize) -> Option<usize> {
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    let mut nested = 0usize;
+    for index in question + 1..toks.len() {
+        let tok = toks[index];
+        if (tok.is_punct(')') && parens == 0)
+            || (tok.is_punct(']') && brackets == 0)
+            || (tok.is_punct('}') && braces == 0)
+        {
+            return None;
+        }
+        if parens == 0 && brackets == 0 && braces == 0 {
+            if tok.is_punct('?') {
+                nested += 1;
+            } else if tok.is_punct(':') {
+                if nested == 0 {
+                    return Some(index);
+                }
+                nested -= 1;
+            }
+        }
+        if tok.is_punct('(') { parens += 1; }
+        if tok.is_punct(')') { parens = parens.saturating_sub(1); }
+        if tok.is_punct('[') { brackets += 1; }
+        if tok.is_punct(']') { brackets = brackets.saturating_sub(1); }
+        if tok.is_punct('{') { braces += 1; }
+        if tok.is_punct('}') { braces = braces.saturating_sub(1); }
+    }
+    None
+}
+
+/// End of a ternary's false branch, stopping at a containing argument/statement delimiter but
+/// respecting nested parentheses, brackets and conditional operators.
+fn ternary_false_branch_end(toks: &[Tok<'_>], colon: usize) -> usize {
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    let mut nested = 0usize;
+    for index in colon + 1..toks.len() {
+        let tok = toks[index];
+        if parens == 0 && brackets == 0 && braces == 0 {
+            if tok.is_punct('?') {
+                nested += 1;
+            } else if tok.is_punct(':') && nested > 0 {
+                nested -= 1;
+            } else if nested == 0 && (tok.is_punct(',') || tok.is_punct(';') || tok.is_punct(')') || tok.is_punct(']') || tok.is_punct('}')) {
+                return index;
+            }
+        }
+        if tok.is_punct('(') { parens += 1; }
+        if tok.is_punct(')') {
+            if parens == 0 { return index; }
+            parens -= 1;
+        }
+        if tok.is_punct('[') { brackets += 1; }
+        if tok.is_punct(']') {
+            if brackets == 0 { return index; }
+            brackets -= 1;
+        }
+        if tok.is_punct('{') { braces += 1; }
+        if tok.is_punct('}') {
+            if braces == 0 { return index; }
+            braces -= 1;
+        }
+    }
+    toks.len()
+}
+
+fn valid_swizzle(name: &str) -> bool {
+    if name.is_empty() || name.len() > 4 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let set = |b| matches!(b, b'x' | b'y' | b'z' | b'w');
+    let color = |b| matches!(b, b'r' | b'g' | b'b' | b'a');
+    let stpq = |b| matches!(b, b's' | b't' | b'p' | b'q');
+    (bytes.iter().all(|b| set(*b)) || bytes.iter().all(|b| color(*b)) || bytes.iter().all(|b| stpq(*b)))
+}
+
+fn apply_access(mut info: ExprType, rest: &[Tok<'_>]) -> Option<ExprType> {
+    let mut index = 0usize;
+    while index < rest.len() {
+        if rest[index].is_punct('.') {
+            let field = *rest.get(index + 1)?;
+            if field.kind != Kind::Ident || info.array_depth != 0 {
+                return None;
+            }
+            info.ty = match info.ty {
+                Ty::IntVector(_) if valid_swizzle(field.text) => {
+                    if field.text.len() == 1 { Ty::IntScalar } else { Ty::IntVector(field.text.len()) }
+                }
+                Ty::UIntVector(_) if valid_swizzle(field.text) => {
+                    if field.text.len() == 1 { Ty::UIntScalar } else { Ty::UIntVector(field.text.len()) }
+                }
+                Ty::Float if valid_swizzle(field.text) => Ty::Float,
+                _ => return None,
+            };
+            index += 2;
+        } else if rest[index].is_punct('[') {
+            let close = matching_forward(rest, index, '[', ']')?;
+            if info.array_depth > 0 {
+                info.array_depth -= 1;
+            } else {
+                info.ty = match info.ty {
+                    Ty::IntVector(_) => Ty::IntScalar,
+                    Ty::UIntVector(_) => Ty::UIntScalar,
+                    Ty::Float => Ty::Float,
+                    _ => return None,
+                };
+            }
+            index = close + 1;
+        } else {
+            return None;
+        }
+    }
+    Some(info)
+}
+
+fn infer_builtin_call(
+    declared: &Declared,
+    name: &str,
+    args: &[(usize, usize)],
+    toks: &[Tok<'_>],
+) -> Option<ExprType> {
+    let types: Vec<_> = args
+        .iter()
+        .map(|&(start, end)| infer_tokens(declared, &toks[start..end]))
+        .collect();
+    let first = types.first().copied().flatten();
+    let any_float = types.iter().flatten().any(|ty| ty.is_float());
+    let sampler = args.first().and_then(|&(start, _)| {
+        let tok = toks.get(start)?;
+        (tok.kind == Kind::Ident)
+            .then(|| declared.samplers.get(tok.text).copied())
+            .flatten()
+    });
+    let scalar_float = || Some(ExprType::scalar(Ty::Float));
+    match name {
+        "min" | "max" | "clamp" | "abs" | "sign" | "mod" => {
+            if any_float { scalar_float() } else { first }
+        }
+        "mix" | "step" | "smoothstep" | "fract" | "floor" | "trunc" | "round"
+        | "ceil" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh"
+        | "cosh" | "tanh" | "pow" | "exp" | "log" | "exp2" | "log2" | "sqrt"
+        | "inversesqrt" | "normalize" | "reflect" | "refract" | "faceforward" | "cross"
+        | "matrixCompMult" | "transpose" | "inverse" | "outerProduct" | "dFdx" | "dFdy"
+        | "fwidth" | "fma" => scalar_float(),
+        "length" | "distance" | "dot" | "determinant" => scalar_float(),
+        "textureQueryLevels" | "textureQuerySamples" => Some(ExprType::scalar(Ty::IntScalar)),
+        "textureSize" => sampler.map(|info| {
+            ExprType::scalar(if info.size_components == 0 {
+                Ty::IntScalar
+            } else {
+                Ty::IntVector(info.size_components)
+            })
+        }),
+        "texture" | "texture1D" | "texture2D" | "texture3D" | "textureCube"
+        | "texture1DProj" | "texture2DProj" | "texture3DProj" | "texture1DLod"
+        | "texture2DLod" | "texture3DLod" | "textureCubeLod" | "texture1DProjLod"
+        | "texture2DProjLod" | "texture3DProjLod" | "textureGrad" | "textureProj"
+        | "textureProjLod" | "textureGradOffset" | "textureOffset" | "textureLod"
+        | "textureLodOffset" | "textureProjGrad" | "textureProjOffset"
+        | "textureProjLodOffset" | "textureProjGradOffset" | "shadow1D" | "shadow2D"
+        | "shadow1DProj" | "shadow2DProj" => sampler.map(|info| ExprType::scalar(info.texel_type)),
+        "any" | "all" => Some(ExprType::scalar(Ty::Bool)),
+        _ => None,
+    }
+}
+
+fn infer_tokens(declared: &Declared, toks: &[Tok<'_>]) -> Option<ExprType> {
+    if toks.is_empty() {
+        return None;
+    }
+    let mut slice = toks;
+    loop {
+        if slice.len() < 2 || !slice[0].is_punct('(') {
+            break;
+        }
+        if matching_forward(slice, 0, '(', ')') != Some(slice.len() - 1) {
+            break;
+        }
+        slice = &slice[1..slice.len() - 1];
+        if slice.is_empty() {
+            return None;
+        }
+    }
+
+    // Ternary branches determine the result type; the condition is bool and must not make an
+    // integer result appear to be floating point.
+    if let Some(question) = top_level_question(slice) {
+        if let Some(colon) = matching_ternary_colon(slice, question) {
+            let yes = infer_tokens(declared, &slice[question + 1..colon])?;
+            let no = infer_tokens(declared, &slice[colon + 1..])?;
+            return common_numeric_type(yes, no);
+        }
+    }
+
+    if let Some(comma) = top_level_operator(slice, &[","]) {
+        return infer_tokens(declared, &slice[comma + 1..]);
+    }
+    if let Some(assign) = top_level_operator(slice, &["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]) {
+        return infer_tokens(declared, &slice[..assign]);
+    }
+    if top_level_operator(slice, &["||", "&&"]).is_some()
+        || top_level_operator(slice, &["==", "!=", "<", ">", "<=", ">="]).is_some()
+    {
+        return Some(ExprType::scalar(Ty::Bool));
+    }
+    if let Some(index) = top_level_operator(slice, &["|", "^", "&", "<<", ">>"]) {
+        let left = infer_tokens(declared, &slice[..index])?;
+        let right = infer_tokens(declared, &slice[index + 1..])?;
+        if left.array_depth != 0 || right.array_depth != 0 || !is_integer_type(left.ty) || !is_integer_type(right.ty) {
+            return None;
+        }
+        return compatible_integer_types(left.ty, right.ty).map(ExprType::scalar);
+    }
+    if let Some(index) = top_level_operator(slice, &["+", "-"]) {
+        let left = infer_tokens(declared, &slice[..index])?;
+        let right = infer_tokens(declared, &slice[index + 1..])?;
+        return common_numeric_type(left, right);
+    }
+    if let Some(index) = top_level_operator(slice, &["*", "/", "%"]) {
+        let left = infer_tokens(declared, &slice[..index])?;
+        let right = infer_tokens(declared, &slice[index + 1..])?;
+        if slice[index].text == "%" {
+            if left.array_depth != 0 || right.array_depth != 0 || !is_integer_type(left.ty) || !is_integer_type(right.ty) {
+                return None;
+            }
+            return compatible_integer_types(left.ty, right.ty).map(ExprType::scalar);
+        }
+        return common_numeric_type(left, right);
+    }
+
+    if slice.len() == 1 {
+        let tok = slice[0];
+        if let Some(ty) = literal_type(&tok) {
+            return Some(ExprType::scalar(ty));
+        }
+        if tok.kind == Kind::Ident {
+            if matches!(tok.text, "true" | "false") {
+                return Some(ExprType::scalar(Ty::Bool));
+            }
+            if let Some(info) = declared.variables.get(tok.text) {
+                return Some(*info);
+            }
+            if FLOAT_BUILTINS.contains(&tok.text) {
+                return Some(ExprType::scalar(Ty::Float));
+            }
+            if INT_SCALAR_BUILTINS.contains(&tok.text) {
+                return Some(ExprType::scalar(Ty::IntScalar));
+            }
+            if matches!(tok.text, "gl_GlobalInvocationID" | "gl_LocalInvocationID" | "gl_WorkGroupID" | "gl_NumWorkGroups") {
+                return Some(ExprType::scalar(Ty::UIntVector(3)));
+            }
+        }
+        return None;
+    }
+
+    if slice[0].kind == Kind::Punct && matches!(slice[0].text, "+" | "-" | "~" | "!" | "++" | "--") {
+        if slice[0].text == "!" {
+            return Some(ExprType::scalar(Ty::Bool));
+        }
+        let inner = infer_tokens(declared, &slice[1..])?;
+        if slice[0].text == "~" && !is_integer_type(inner.ty) {
+            return None;
+        }
+        return Some(inner);
+    }
+    if slice.last().is_some_and(|t| t.kind == Kind::Punct && matches!(t.text, "++" | "--")) {
+        return infer_tokens(declared, &slice[..slice.len() - 1]);
+    }
+
+    // Numeric constructors and user/builtin calls, optionally followed by a vector swizzle or
+    // array subscript. The argument list is not inspected for a constructor's result type.
+    if slice[0].kind == Kind::Ident && slice.get(1).is_some_and(|t| t.is_punct('(')) {
+        let close = matching_forward(slice, 1, '(', ')')?;
+        let name = slice[0].text;
+        let base = if let Some(ty) = numeric_type(name) {
+            Some(ExprType::scalar(ty))
+        } else if let Some(return_ty) = declared.function_returns.get(name) {
+            (*return_ty).map(ExprType::scalar)
+        } else {
+            let args = split_args(slice, 1, close);
+            infer_builtin_call(declared, name, &args, slice)
+        }?;
+        return apply_access(base, &slice[close + 1..]);
+    }
+
+    // Parenthesized base expressions may be followed by an access chain, e.g. `(ivec2(x)).x`.
+    if slice[0].is_punct('(') {
+        let close = matching_forward(slice, 0, '(', ')')?;
+        let base = infer_tokens(declared, &slice[1..close])?;
+        return apply_access(base, &slice[close + 1..]);
+    }
+
+    if slice[0].kind == Kind::Ident {
+        let base = if let Some(info) = declared.variables.get(slice[0].text) {
+            *info
+        } else if FLOAT_BUILTINS.contains(&slice[0].text) {
+            ExprType::scalar(Ty::Float)
+        } else if INT_SCALAR_BUILTINS.contains(&slice[0].text) {
+            ExprType::scalar(Ty::IntScalar)
+        } else if matches!(slice[0].text, "gl_GlobalInvocationID" | "gl_LocalInvocationID" | "gl_WorkGroupID" | "gl_NumWorkGroups") {
+            ExprType::scalar(Ty::UIntVector(3))
+        } else {
+            return None;
+        };
+        return apply_access(base, &slice[1..]);
+    }
+    None
 }
 
 fn tokenize(line: &str) -> Vec<Tok<'_>> {
@@ -497,240 +946,280 @@ fn literal_kind(text: &str) -> Kind {
 
 /// How many components a member or subscript chain selects from a vector, or `None` when the
 /// chain does not select any. `uv.y` and `uv[0]` select one, `uv.xy` two, `uv` none.
-/// What follows the root identifier of an integer-vector expression.
-#[derive(PartialEq)]
-enum Selection {
-    /// Nothing, or a call: the value keeps the type it already has and converts as a whole.
-    Whole,
-    /// A swizzle or index selecting this many components.
-    Width(usize),
-    /// Not an access chain at all -- an operator, or something this pass will not model.
-    NotAChain,
+/// Counts the dimensions following a declared name, e.g. `ivec2 table[4][2]`.
+fn array_depth_after(toks: &[Tok<'_>], name_index: usize) -> usize {
+    let mut index = name_index + 1;
+    let mut depth = 0usize;
+    while toks.get(index).is_some_and(|t| t.is_punct('[')) {
+        let Some(close) = matching_forward(toks, index, '[', ']') else {
+            break;
+        };
+        depth += 1;
+        index = close + 1;
+    }
+    depth
 }
 
-/// Reads the access chain that follows the root identifier in `toks`, which starts at the name.
-fn selection(toks: &[Tok<'_>]) -> Selection {
-    let mut index = 1;
-    let mut selected = 0usize;
-    while index < toks.len() {
-        match (toks.get(index), toks.get(index + 1)) {
-            (Some(dot), Some(field)) if dot.is_punct('.') && field.kind == Kind::Ident => {
-                // A swizzle names one component per letter; anything else is a struct field,
-                // whose type this pass does not model.
-                let all_component = !field.text.is_empty()
-                    && field.text.bytes().all(|b| {
-                        matches!(b, b'x' | b'y' | b'z' | b'w' | b'r' | b'g' | b'b' | b'a'
-                            | b's' | b't' | b'p' | b'q')
-                    });
-                if !all_component {
-                    return Selection::NotAChain;
-                }
-                selected += field.text.len();
-                index += 2;
-            }
-            (Some(open), _) if open.is_punct('[') => {
-                let Some(close) = matching_forward(toks, index, '[', ']') else {
-                    return Selection::NotAChain;
-                };
-                if !toks[index + 1..close].iter().all(|t| t.kind == Kind::IntLit) {
-                    return Selection::NotAChain;
-                }
-                selected += 1;
-                index = close + 1;
-            }
-            // A call: the callee's declared return type is what this expression has, so it
-            // converts as a whole rather than selecting components.
-            (Some(open), _) if open.is_punct('(') => {
-                let Some(close) = matching_forward(toks, index, '(', ')') else {
-                    return Selection::NotAChain;
-                };
-                index = close + 1;
-            }
-            _ => return Selection::NotAChain,
+fn observe_variable<'a>(
+    name: &'a str,
+    info: ExprType,
+    vars: &mut HashMap<&'a str, ExprType>,
+    conflicted: &mut HashSet<&'a str>,
+) {
+    match vars.get(name) {
+        Some(previous) if *previous != info => {
+            conflicted.insert(name);
+        }
+        Some(_) => {}
+        None => {
+            vars.insert(name, info);
         }
     }
-    if selected == 0 { Selection::Whole } else { Selection::Width(selected) }
 }
 
-/// Collects every identifier declared with a known numeric type, across globals, function
-/// parameters and locals: `<type> <name>` and its comma-separated continuations.
-fn collect_declared<'a>(src: &'a str) -> Declared {
-    // Name -> type, then conflicting names dropped. Doing it this way means a name can never
-    // end up believing it is both a float and an integer.
-    let mut vars: HashMap<&str, Ty> = HashMap::new();
-    let mut conflicted: HashSet<&str> = HashSet::new();
-    let mut funcs: HashMap<&str, Option<usize>> = HashMap::new();
-
-    let observe = |name: &'a str, ty: Ty, vars: &mut HashMap<&'a str, Ty>, conflicted: &mut HashSet<&'a str>| {
-        match vars.get(name) {
-            Some(previous) if *previous != ty => {
-                conflicted.insert(name);
-            }
-            Some(_) => {}
-            None => {
-                vars.insert(name, ty);
-            }
+fn observe_sampler<'a>(
+    name: &'a str,
+    info: SamplerInfo,
+    samplers: &mut HashMap<&'a str, SamplerInfo>,
+    conflicted: &mut HashSet<&'a str>,
+) {
+    match samplers.get(name) {
+        Some(previous) if *previous != info => {
+            conflicted.insert(name);
         }
-    };
+        Some(_) => {}
+        None => {
+            samplers.insert(name, info);
+        }
+    }
+}
 
-    for line in src.lines() {
-        // A preprocessor line has no type keyword, and `#define A float` would otherwise look
-        // like a declaration of a type.
-        if line.trim_start().starts_with('#') {
+/// Collects numeric variables, sampler types and unambiguous numeric function returns from
+/// declarations, parameters and locals. Initializers and nested call commas are skipped when
+/// following comma-separated declarators.
+fn collect_declared(src: &str) -> Declared {
+    let code = mask_source_for_analysis(src);
+    let toks = tokenize(&code);
+    let mut vars: HashMap<&str, ExprType> = HashMap::new();
+    let mut conflicted: HashSet<&str> = HashSet::new();
+    let mut functions: HashMap<&str, Option<Ty>> = HashMap::new();
+
+    for (index, tok) in toks.iter().enumerate() {
+        if tok.kind != Kind::Ident {
             continue;
         }
-        let toks = tokenize(line);
-        for (index, tok) in toks.iter().enumerate() {
-            if tok.kind != Kind::Ident {
-                continue;
-            }
-            let Some(ty) = numeric_type(tok.text) else { continue };
-            // `int(value)` and `ivec2(value)` are constructors, not declarations of a variable
-            // named `value`. Treating the constructor argument as a declaration can conflict
-            // with its real type later in this flat collector, hiding floats used by `clamp`.
-            if toks.get(index + 1).is_some_and(|t| t.is_punct('(')) {
-                continue;
-            }
-            // The token after the type must be a name: `floatx` and a bare `vec3` are not
-            // declarations. Pointer stars (`float *x`) are stepped over.
-            let mut next = index + 1;
-            while let Some(t) = toks.get(next) {
-                if t.is_punct('*') {
-                    next += 1;
-                    continue;
-                }
+        let Some(ty) = numeric_type(tok.text) else { continue };
+        // A numeric constructor is not a declaration. The macro/comment masker has already
+        // removed text that could otherwise look like a constructor call.
+        if toks.get(index + 1).is_some_and(|t| t.is_punct('(')) {
+            continue;
+        }
+        let mut name_index = index + 1;
+        while toks.get(name_index).is_some_and(|t| t.is_punct('*')) {
+            name_index += 1;
+        }
+        let Some(name) = toks.get(name_index).filter(|t| t.kind == Kind::Ident) else {
+            continue;
+        };
+
+        if toks.get(name_index + 1).is_some_and(|t| t.is_punct('(')) {
+            functions
+                .entry(name.text)
+                .and_modify(|previous| {
+                    if *previous != Some(ty) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(ty));
+            continue;
+        }
+
+        let info = ExprType {
+            ty,
+            array_depth: array_depth_after(&toks, name_index),
+        };
+        observe_variable(name.text, info, &mut vars, &mut conflicted);
+
+        // Follow comma-separated declarators while skipping any initializer. A type keyword
+        // after a comma starts a separately typed function parameter; otherwise the prior
+        // declaration's type carries forward.
+        let mut cursor = name_index + 1;
+        let mut nested = 0usize;
+        while cursor < toks.len() {
+            let current = toks[cursor];
+            if nested == 0 && (current.is_punct(';') || current.is_punct(')') || current.is_punct('{') || current.is_punct('}')) {
                 break;
             }
-            let Some(name) = toks.get(next) else { continue };
-            if name.kind != Kind::Ident {
-                continue;
-            }
-            // `uvec3 unpack(uvec2 data)` declares a function: its return type is what a call
-            // needs, and recording the name as a variable would let a rewrite wrap the callee.
-            if toks.get(next + 1).is_some_and(|t| t.is_punct('(')) {
-                if let Some(components) = match ty {
-                    Ty::IntScalar => Some(None),
-                    Ty::IntVector(n) => Some(Some(n)),
-                    Ty::Float => None,
-                } {
-                    funcs.entry(name.text).or_insert(components);
-                }
-                continue;
-            }
-            observe(name.text, ty, &mut vars, &mut conflicted);
-            // `float a = f(x), b = g(y);` declares both, and a parameter list runs the same way.
-            let mut scan = next;
-            while let Some(t) = toks.get(scan + 1) {
-                if !t.is_punct(',') {
-                    break;
-                }
-                match toks.get(scan + 2) {
-                    Some(after) if after.kind == Kind::Ident => {
-                        // The next declarator's own type keyword is not a name.
-                        let after_is_type = FLOAT_TYPES.contains(&after.text)
-                            || INT_SCALAR_TYPES.contains(&after.text)
-                            || INT_VECTOR_TYPES.iter().any(|(t, _)| *t == after.text);
-                        if !after_is_type {
-                            observe(after.text, ty, &mut vars, &mut conflicted);
-                        }
-                        scan += 2;
+            if nested == 0 && current.is_punct(',') {
+                let mut candidate = cursor + 1;
+                let mut candidate_ty = ty;
+                if let Some(next_type) = toks.get(candidate).and_then(|t| numeric_type(t.text)) {
+                    if toks.get(candidate + 1).is_some_and(|t| t.kind == Kind::Ident)
+                        && !toks.get(candidate + 2).is_some_and(|t| t.is_punct('('))
+                    {
+                        candidate_ty = next_type;
+                        candidate += 1;
                     }
-                    Some(after) if ty_matches(after, ty) => {
-                        // `float f(vec2 a, vec3 b)` -- the list carries its own types.
-                        observe(toks[scan + 3].text, ty_of(&toks[scan + 3]), &mut vars, &mut conflicted);
-                        scan += 3;
+                }
+                if let Some(candidate_name) = toks.get(candidate).filter(|t| t.kind == Kind::Ident) {
+                    if !toks.get(candidate + 1).is_some_and(|t| t.is_punct('(')) {
+                        let candidate_info = ExprType {
+                            ty: candidate_ty,
+                            array_depth: array_depth_after(&toks, candidate),
+                        };
+                        observe_variable(candidate_name.text, candidate_info, &mut vars, &mut conflicted);
+                        cursor = candidate + 1;
+                        continue;
                     }
-                    _ => break,
                 }
             }
+            if current.is_punct('(') || current.is_punct('[') || current.is_punct('{') {
+                nested += 1;
+            } else if current.is_punct(')') || current.is_punct(']') || current.is_punct('}') {
+                nested = nested.saturating_sub(1);
+            }
+            cursor += 1;
+        }
+    }
+
+    // Non-numeric return types still make a same-named numeric overload ambiguous. Record
+    // them as unknown rather than inferring a float/int result from only part of the overload set.
+    for (index, tok) in toks.iter().enumerate() {
+        if tok.kind != Kind::Ident || !matches!(tok.text, "bool" | "void") {
+            continue;
+        }
+        let Some(name) = toks.get(index + 1).filter(|t| t.kind == Kind::Ident) else {
+            continue;
+        };
+        if !toks.get(index + 2).is_some_and(|t| t.is_punct('(')) {
+            continue;
+        }
+        functions
+            .entry(name.text)
+            .and_modify(|previous| *previous = None)
+            .or_insert(None);
+    }
+
+    let mut samplers: HashMap<&str, SamplerInfo> = HashMap::new();
+    let mut conflicted_samplers: HashSet<&str> = HashSet::new();
+    for (index, tok) in toks.iter().enumerate() {
+        if tok.kind != Kind::Ident {
+            continue;
+        }
+        let Some(info) = sampler_info(tok.text) else { continue };
+        let mut name_index = index + 1;
+        while toks.get(name_index).is_some_and(|t| t.is_punct('*')) {
+            name_index += 1;
+        }
+        let Some(name) = toks.get(name_index).filter(|t| t.kind == Kind::Ident) else {
+            continue;
+        };
+        if toks.get(name_index + 1).is_some_and(|t| t.is_punct('(')) {
+            continue;
+        }
+        observe_sampler(name.text, info, &mut samplers, &mut conflicted_samplers);
+
+        let mut cursor = name_index + 1;
+        let mut nested = 0usize;
+        while cursor < toks.len() {
+            let current = toks[cursor];
+            if nested == 0
+                && (current.is_punct(';')
+                    || current.is_punct(')')
+                    || current.is_punct('{')
+                    || current.is_punct('}'))
+            {
+                break;
+            }
+            if nested == 0 && current.is_punct(',') {
+                let mut candidate = cursor + 1;
+                let mut candidate_info = info;
+                if let Some(next_info) = toks.get(candidate).and_then(|t| sampler_info(t.text)) {
+                    if toks.get(candidate + 1).is_some_and(|t| t.kind == Kind::Ident)
+                        && !toks.get(candidate + 2).is_some_and(|t| t.is_punct('('))
+                    {
+                        candidate_info = next_info;
+                        candidate += 1;
+                    }
+                }
+                if let Some(candidate_name) = toks.get(candidate).filter(|t| t.kind == Kind::Ident) {
+                    if !toks.get(candidate + 1).is_some_and(|t| t.is_punct('(')) {
+                        observe_sampler(
+                            candidate_name.text,
+                            candidate_info,
+                            &mut samplers,
+                            &mut conflicted_samplers,
+                        );
+                        cursor = candidate + 1;
+                        continue;
+                    }
+                }
+            }
+            if current.is_punct('(') || current.is_punct('[') || current.is_punct('{') {
+                nested += 1;
+            } else if current.is_punct(')') || current.is_punct(']') || current.is_punct('}') {
+                nested = nested.saturating_sub(1);
+            }
+            cursor += 1;
         }
     }
 
     let mut declared = Declared::default();
-    declared
-        .int_scalars
-        .extend(INT_SCALAR_BUILTINS.iter().map(|name| (*name).to_string()));
-    for (name, ty) in vars {
-        if conflicted.contains(name) {
-            continue;
-        }
-        match ty {
-            Ty::Float => {
-                declared.floats.insert(name.to_string());
-            }
-            Ty::IntScalar => {
-                declared.int_scalars.insert(name.to_string());
-            }
-            Ty::IntVector(n) => {
-                declared.int_vectors.insert(name.to_string(), n);
-            }
+    for (name, info) in vars {
+        if !conflicted.contains(name) {
+            declared.variables.insert(name.to_string(), info);
         }
     }
-    declared.int_funcs = funcs.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+    declared.function_returns = functions
+        .into_iter()
+        .map(|(name, ty)| (name.to_string(), ty))
+        .collect();
+    for (name, info) in samplers {
+        if !conflicted_samplers.contains(name) && !declared.variables.contains_key(name) {
+            declared.samplers.insert(name.to_string(), info);
+        }
+    }
     declared
-}
-
-/// Whether `tok` is the type keyword matching a declarator's `ty`.
-fn ty_matches(tok: &Tok<'_>, ty: Ty) -> bool {
-    match ty {
-        Ty::Float => FLOAT_TYPES.contains(&tok.text),
-        Ty::IntScalar => INT_SCALAR_TYPES.contains(&tok.text),
-        Ty::IntVector(n) => INT_VECTOR_TYPES.contains(&(tok.text, n)),
-    }
-}
-
-fn ty_of(tok: &Tok<'_>) -> Ty {
-    if FLOAT_TYPES.contains(&tok.text) {
-        Ty::Float
-    } else if INT_SCALAR_TYPES.contains(&tok.text) {
-        Ty::IntScalar
-    } else {
-        INT_VECTOR_TYPES
-            .iter()
-            .find(|(t, _)| *t == tok.text)
-            .map_or(Ty::Float, |(_, n)| Ty::IntVector(*n))
-    }
 }
 
 /// The token range of the operand ending at `index - 1`, if there is a simple one there.
 fn operand_before(toks: &[Tok<'_>], index: usize) -> Option<(usize, usize)> {
-    let tok = *toks.get(index.checked_sub(1)?)?;
+    let end = index.checked_sub(1)?;
+    let tok = *toks.get(end)?;
+    let start = match tok.kind {
+        Kind::IntLit | Kind::OpaqueLit => end,
+        Kind::Ident => back_over_operand_start(toks, end),
+        Kind::Punct if tok.is_punct(')') || tok.is_punct(']') => back_over_operand_start(toks, end),
+        _ => return None,
+    };
+    Some((include_prefix_operators(toks, start), index))
+}
+
+/// The token range of the operand starting at `index + 1`, including a unary sign or prefix
+/// increment/decrement where present.
+fn operand_after(toks: &[Tok<'_>], index: usize) -> Option<(usize, usize)> {
+    let first = index + 1;
+    let tok = *toks.get(first)?;
+    if is_unary_operator_at(toks, first) {
+        let (_, end) = operand_after(toks, first)?;
+        return Some((first, end));
+    }
     match tok.kind {
-        Kind::IntLit | Kind::OpaqueLit => Some((index - 1, index)),
-        Kind::Ident => Some(back_over_chain(toks, index - 1)),
-        Kind::Punct if tok.is_punct(')') => {
-            let open = matching_back(toks, index - 1, '(', ')')?;
-            let mut first = open;
-            if open > 0 && toks[open - 1].kind == Kind::Ident {
-                first = open - 1;
-            }
-            // `index - 1` is the `)`, so the operand ends there: `index` is exclusive. Returning
-            // `index + 1` would swallow the operator that follows, which then read as part of
-            // the call's argument list.
-            Some((first, index))
+        Kind::IntLit | Kind::OpaqueLit => Some((first, first + 1)),
+        Kind::Ident => Some((first, forward_over_chain(toks, first))),
+        Kind::Punct if tok.is_punct('(') => {
+            let close = matching_forward(toks, first, '(', ')')?;
+            Some((first, forward_over_chain(toks, close)))
         }
-        Kind::Punct if tok.is_punct('!') => operand_before(toks, index - 1),
         _ => None,
     }
 }
 
-/// The token range of the operand starting at `index + 1`, if there is a simple one there.
-fn operand_after(toks: &[Tok<'_>], index: usize) -> Option<(usize, usize)> {
-    let tok = *toks.get(index + 1)?;
-    match tok.kind {
-        Kind::IntLit | Kind::OpaqueLit => Some((index + 1, index + 2)),
-        Kind::Ident => Some((index + 1, forward_over_chain(toks, index + 1))),
-        Kind::Punct if tok.is_punct('(') => {
-            let close = matching_forward(toks, index + 1, '(', ')')?;
-            let mut first = index + 1;
-            if index > 0 && toks[index].kind == Kind::Ident {
-                first = index;
-            }
-            Some((first, forward_over_chain(toks, close)))
-        }
-        Kind::Punct if tok.is_punct('!') => operand_after(toks, index + 1),
-        _ => None,
+fn include_prefix_operators(toks: &[Tok<'_>], mut start: usize) -> usize {
+    while start > 0 && is_unary_operator_at(toks, start - 1) {
+        start -= 1;
     }
+    start
 }
 
 /// Extends an operand whose last token is at `last` over `.field` accesses and `[...]`
@@ -761,30 +1250,42 @@ fn forward_over_chain(toks: &[Tok<'_>], last: usize) -> usize {
     }
 }
 
-/// Extends an operand starting at `first` back over `.field` accesses and `[...]` subscripts.
-fn back_over_chain(toks: &[Tok<'_>], first: usize) -> (usize, usize) {
-    let mut start = first;
-    let mut end = first + 1;
+/// Finds the first token of an operand ending at `end`, backing over calls, members and
+/// nested array/vector subscripts (`fetch()[i].xy`, `values[i][j]`).
+fn back_over_operand_start(toks: &[Tok<'_>], end: usize) -> usize {
+    let mut start = end;
     loop {
-        if start >= 1 && toks[start - 1].is_punct('.') && start >= 2 && toks[start - 2].kind == Kind::Ident {
-            start -= 2;
+        let Some(tok) = toks.get(start) else { return start };
+        if tok.is_punct(']') {
+            let Some(open) = matching_back(toks, start, '[', ']') else { return start };
+            if open > 0
+                && (toks[open - 1].is_punct(']')
+                    || toks[open - 1].is_punct(')')
+                    || toks[open - 1].kind == Kind::Ident)
+            {
+                start = open - 1;
+            } else {
+                start = open;
+            }
             continue;
         }
-        if start >= 1 && toks[start - 1].is_punct(']') {
-            match matching_back(toks, start - 1, '[', ']') {
-                Some(open) => {
-                    start = open;
-                    // `name[i]` -- the name is part of the operand.
-                    if start >= 1 && toks[start - 1].kind == Kind::Ident {
-                        start -= 1;
-                    }
-                    end = end.max(start + 1);
-                    continue;
-                }
-                None => return (start, end),
-            }
+        if tok.is_punct(')') {
+            let Some(open) = matching_back(toks, start, '(', ')') else { return start };
+            start = if open > 0 && toks[open - 1].kind == Kind::Ident {
+                open - 1
+            } else {
+                open
+            };
+            continue;
         }
-        return (start, end);
+        if tok.kind == Kind::Ident && start >= 1 && toks[start - 1].is_punct('.') {
+            if start >= 2 {
+                start -= 2;
+                continue;
+            }
+            return start;
+        }
+        return start;
     }
 }
 
@@ -833,119 +1334,27 @@ enum Edit {
 /// `float(eyeBrightnessSmooth.y)`, not `float(eyeBrightnessSmooth).y`.
 type EditAt = (usize, usize, Edit);
 
-/// Widens the integer literals in `line` that a desktop compiler would have converted to
-/// float, and returns the rewritten line.
-fn widen_line(line: &str, declared: &Declared) -> String {
-    let toks = tokenize(line);
-    if toks.is_empty() {
-        return line.to_string();
-    }
-    // Overlapping rewrites of the same operand are de-duplicated by start index.
-    let mut edits: Vec<EditAt> = Vec::new();
-    let text_of = |range: (usize, usize)| {
-        &line[toks[range.0].start..toks[range.1 - 1].end]
-    };
-    // The integer operand of an operation whose other operand is float. Desktop GLSL converted
-    // it; ES does not, so it has to be converted here. A literal widens, an integer-typed
-    // expression gets a cast, and a parenthesised integer expression widens literal by literal.
-    let retarget = |int_side: (usize, usize), edits: &mut Vec<EditAt>| {
-        if toks[int_side.0].is_punct('(') && declared.is_pure_int_expr(text_of(int_side)) {
-            for offset in 0..int_side.1 - int_side.0 {
-                let one = (int_side.0 + offset, int_side.0 + offset + 1);
-                if toks[one.0].kind == Kind::IntLit {
-                    edits.push((one.0, one.1, Edit::Widen));
-                }
-            }
-        } else if let Some(edit) = declared.retype_of(text_of(int_side)) {
-            edits.push((int_side.0, int_side.1, edit));
-        } else if toks[int_side.0].kind == Kind::IntLit && int_side.1 == int_side.0 + 1 {
-            edits.push((int_side.0, int_side.1, Edit::Widen));
-        } else if declared.is_int_expr(text_of(int_side)) {
-            edits.push((int_side.0, int_side.1, Edit::FloatCast));
-        }
-    };
-
-    for index in 0..toks.len() {
-        let tok = toks[index];
-
-        // Function arguments: `max(v.x, 0)` needs the `0` widened once a sibling argument is a
-        // float, because ES has no implicit conversion for arguments either. Restricted to the
-        // known float builtins: their every parameter is a float, whereas `textureLod` on an
-        // integer sampler and `texelFetch` both take integer parameters that must stay integers.
-        if tok.kind == Kind::Ident
-            && is_builtin_float_call(tok.text)
-            && toks.get(index + 1).is_some_and(|t| t.is_punct('('))
-        {
-            if let Some(close) = matching_forward(&toks, index + 1, '(', ')') {
-                let args = split_args(&toks, index + 1, close);
-                let unconditional = is_float_only_builtin_call(tok.text);
-                if unconditional || args.iter().any(|arg| declared.holds_float(text_of(*arg))) {
-                    for arg in args {
-                        retarget(arg, &mut edits);
-                    }
-                }
-            }
-        }
-
-        if tok.kind != Kind::Punct {
-            continue;
-        }
-        match tok.text {
-            // Arithmetic and comparison operators. Desktop GLSL evaluated all of these by
-            // converting the integer side to float, so `float == int` is exactly as invalid in
-            // ES as `float * int` is.
-            "*" | "/" | "+" | "-" | "==" | "!=" | "<" | ">" | "<=" | ">=" => {
-                let (Some(left), Some(right)) =
-                    (operand_before(&toks, index), operand_after(&toks, index))
-                else {
-                    continue;
-                };
-                match (
-                    declared.holds_float(text_of(left)),
-                    declared.holds_float(text_of(right)),
-                ) {
-                    // Both sides are already float, so there is no conversion to make.
-                    (true, true) => {}
-                    (true, false) => retarget(right, &mut edits),
-                    (false, true) => retarget(left, &mut edits),
-                    (false, false) => {}
-                }
-            }
-            // Plain assignment: `float f; ... f = 0;` is an error in ES, legal on desktop.
-            "=" => {
-                let (Some(left), Some(right)) =
-                    (operand_before(&toks, index), operand_after(&toks, index))
-                else {
-                    continue;
-                };
-                if declared.is_float_name(text_of(left)) {
-                    retarget(right, &mut edits);
-                }
-            }
-            _ => {}
-        }
-    }
-
+fn apply_edits(src: &str, toks: &[Tok<'_>], mut edits: Vec<EditAt>) -> String {
     if edits.is_empty() {
-        return line.to_string();
+        return src.to_string();
     }
-    // Keep the widest rewrite when ranges overlap: a `float(...)` cast covers the whole
-    // operand, so it supersedes any literal widening inside it.
-    edits.sort_by_key(|(first, last, _)| (*first, *last));
-    edits.dedup_by_key(|(first, last, _)| (*first, *last));
-
-    let mut out = String::with_capacity(line.len() + edits.len() * 8);
-    let mut cursor = 0;
-    let mut skip_until = 0;
+    // Prefer the widest edit for a shared start: a float(...) cast around an expression
+    // supersedes any literal-only edit nested inside it.
+    edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = String::with_capacity(src.len() + edits.len() * 8);
+    let mut cursor = 0usize;
+    let mut skip_until = 0usize;
     for (first, last, edit) in edits {
-        // Ranges are half-open token indices, so `last - 1` is the final token covered.
-        let start = toks[first].start;
-        if start < skip_until {
+        if first >= last || last > toks.len() {
             continue;
         }
+        let start = toks[first].start;
         let end = toks[last - 1].end;
-        out.push_str(&line[cursor..start]);
-        let operand = &line[start..end];
+        if start < skip_until || end > src.len() {
+            continue;
+        }
+        out.push_str(&src[cursor..start]);
+        let operand = &src[start..end];
         match edit {
             Edit::Widen => {
                 out.push_str(operand);
@@ -965,8 +1374,248 @@ fn widen_line(line: &str, declared: &Declared) -> String {
         cursor = end;
         skip_until = end;
     }
-    out.push_str(&line[cursor..]);
+    out.push_str(&src[cursor..]);
     out
+}
+
+/// Keep only innermost overlapping edits for this pass. The containing expression is retried
+/// after those edits have been applied and the source has been re-inferred; otherwise a broad
+/// cast could swallow a required conversion inside a nested float-only builtin.
+fn innermost_edits(edits: Vec<EditAt>) -> Vec<EditAt> {
+    let all = edits.clone();
+    edits
+        .into_iter()
+        .filter(|outer| {
+            !all.iter().any(|inner| {
+                outer != inner
+                    && outer.0 <= inner.0
+                    && inner.1 <= outer.1
+                    && (outer.0 < inner.0 || inner.1 < outer.1)
+            })
+        })
+        .collect()
+}
+
+/// Remove parentheses that surround the entire token range while retaining source indices.
+fn strip_outer_parentheses(toks: &[Tok<'_>], mut start: usize, mut end: usize) -> (usize, usize) {
+    loop {
+        if end <= start + 1 || !toks[start].is_punct('(') {
+            break;
+        }
+        if matching_forward(toks, start, '(', ')') != Some(end - 1) {
+            break;
+        }
+        start += 1;
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Add the smallest safe conversion for an integer expression. Conditional branches are
+/// converted independently so `cond ? 1 : -1` remains a float conditional with floating-point
+/// arms; function-call arguments inside those arms are left intact.
+fn retarget_range(
+    declared: &Declared,
+    toks: &[Tok<'_>],
+    range: (usize, usize),
+    edits: &mut Vec<EditAt>,
+) {
+    let (start, end) = range;
+    if start >= end || end > toks.len() {
+        return;
+    }
+    let (start, end) = strip_outer_parentheses(toks, start, end);
+    if start >= end {
+        return;
+    }
+    let expression = &toks[start..end];
+    if let Some(question) = top_level_question(expression) {
+        if let Some(colon) = matching_ternary_colon(expression, question) {
+            let false_end = ternary_false_branch_end(expression, colon);
+            if false_end == expression.len() {
+                let yes = (start + question + 1, start + colon);
+                let no = (start + colon + 1, start + false_end);
+                if let (Some(yes_ty), Some(no_ty)) = (
+                    infer_tokens(declared, &toks[yes.0..yes.1]),
+                    infer_tokens(declared, &toks[no.0..no.1]),
+                ) {
+                    if common_numeric_type(yes_ty, no_ty).is_some() {
+                        if yes_ty.ty == Ty::Float {
+                            if no_ty.integer_cast().is_some() {
+                                retarget_range(declared, toks, no, edits);
+                            }
+                            return;
+                        }
+                        if no_ty.ty == Ty::Float {
+                            if yes_ty.integer_cast().is_some() {
+                                retarget_range(declared, toks, yes, edits);
+                            }
+                            return;
+                        }
+                        if yes_ty.integer_cast().is_some() && no_ty.integer_cast().is_some() {
+                            retarget_range(declared, toks, yes, edits);
+                            retarget_range(declared, toks, no, edits);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A sign belongs to the integer literal semantically, but only the literal token is changed
+    // so `-1` becomes `-1.0` rather than the less readable `float(-1)`.
+    if end == start + 2
+        && toks[start].kind == Kind::Punct
+        && matches!(toks[start].text, "+" | "-")
+        && is_unary_operator_at(toks, start)
+        && toks[start + 1].kind == Kind::IntLit
+    {
+        edits.push((start + 1, end, Edit::Widen));
+        return;
+    }
+
+    let Some(edit) = infer_tokens(declared, &toks[start..end]).and_then(ExprType::integer_cast)
+    else {
+        return;
+    };
+    let edit = if end == start + 1 && toks[start].kind == Kind::IntLit && edit == Edit::FloatCast {
+        Edit::Widen
+    } else {
+        edit
+    };
+    edits.push((start, end, edit));
+}
+
+/// Returns a complete right-hand assignment expression, stopping before the containing
+/// argument, declarator, or statement delimiter.
+fn assignment_rhs_range(toks: &[Tok<'_>], operator: usize) -> Option<(usize, usize)> {
+    let start = operator + 1;
+    if start >= toks.len() {
+        return None;
+    }
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    for index in start..toks.len() {
+        let tok = toks[index];
+        if parens == 0 && brackets == 0 && braces == 0
+            && (tok.is_punct(',') || tok.is_punct(';') || tok.is_punct(')')
+                || tok.is_punct(']') || tok.is_punct('}'))
+        {
+            return (start < index).then_some((start, index));
+        }
+        if tok.is_punct('(') { parens += 1; }
+        if tok.is_punct(')') {
+            if parens == 0 { return (start < index).then_some((start, index)); }
+            parens -= 1;
+        }
+        if tok.is_punct('[') { brackets += 1; }
+        if tok.is_punct(']') {
+            if brackets == 0 { return (start < index).then_some((start, index)); }
+            brackets -= 1;
+        }
+        if tok.is_punct('{') { braces += 1; }
+        if tok.is_punct('}') {
+            if braces == 0 { return (start < index).then_some((start, index)); }
+            braces -= 1;
+        }
+    }
+    (start < toks.len()).then_some((start, toks.len()))
+}
+
+/// Makes any integer expression required to match a floating-point context explicit for ESSL.
+/// The whole shader is tokenized at once so multiline calls/expressions work and comments stay
+/// byte-for-byte unchanged. All edits are applied to the original source offsets.
+fn widen_source_once(src: &str, declared: &Declared) -> String {
+    let code = mask_source_for_analysis(src);
+    let toks = tokenize(&code);
+    if toks.is_empty() {
+        return src.to_string();
+    }
+    let mut edits: Vec<EditAt> = Vec::new();
+    let mut assignment_edits: Vec<EditAt> = Vec::new();
+    let text_of = |range: (usize, usize)| &code[toks[range.0].start..toks[range.1 - 1].end];
+    let retarget = |range: (usize, usize), edits: &mut Vec<EditAt>| {
+        retarget_range(declared, &toks, range, edits);
+    };
+
+    for index in 0..toks.len() {
+        let tok = toks[index];
+
+        // Float-only builtins take float arguments; min/max/clamp/mod are overloaded and are
+        // widened only when a sibling argument is already known to be float.
+        if tok.kind == Kind::Ident
+            && is_builtin_float_call(tok.text)
+            && toks.get(index + 1).is_some_and(|t| t.is_punct('('))
+        {
+            if let Some(close) = matching_forward(&toks, index + 1, '(', ')') {
+                let args = split_args(&toks, index + 1, close);
+                let unconditional = is_float_only_builtin_call(tok.text);
+                if unconditional || args.iter().any(|arg| declared.holds_float(text_of(*arg))) {
+                    for arg in args {
+                        retarget(arg, &mut edits);
+                    }
+                }
+            }
+        }
+
+        if tok.kind != Kind::Punct {
+            continue;
+        }
+        match tok.text {
+            // A mixed arithmetic/comparison operator converts its integer operand on desktop.
+            "*" | "/" | "+" | "-" | "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                let (Some(left), Some(right)) =
+                    (operand_before(&toks, index), operand_after(&toks, index))
+                else {
+                    continue;
+                };
+                match (
+                    declared.holds_float(text_of(left)),
+                    declared.holds_float(text_of(right)),
+                ) {
+                    (true, true) => {}
+                    (true, false) => retarget(right, &mut edits),
+                    (false, true) => retarget(left, &mut edits),
+                    (false, false) => {}
+                }
+            }
+            // A conditional expression promotes its two result branches to a common type.
+            "?" => {
+                let Some(colon) = matching_ternary_colon(&toks, index) else { continue };
+                let yes = (index + 1, colon);
+                let no = (colon + 1, ternary_false_branch_end(&toks, colon));
+                let (Some(yes_ty), Some(no_ty)) = (
+                    infer_tokens(declared, &toks[yes.0..yes.1]),
+                    infer_tokens(declared, &toks[no.0..no.1]),
+                ) else {
+                    continue;
+                };
+                if yes_ty.ty == Ty::Float && no_ty.integer_cast().is_some() {
+                    retarget(no, &mut edits);
+                } else if no_ty.ty == Ty::Float && yes_ty.integer_cast().is_some() {
+                    retarget(yes, &mut edits);
+                }
+            }
+            // Assignment to a float target and compound arithmetic assignment both need an
+            // explicit cast/widening of the right-hand side. Integer/bitwise compounds stay put.
+            "=" | "+=" | "-=" | "*=" | "/=" => {
+                let (Some(left), Some(right)) =
+                    (operand_before(&toks, index), assignment_rhs_range(&toks, index))
+                else {
+                    continue;
+                };
+                if declared.is_float_name(text_of(left)) {
+                    retarget(right, &mut assignment_edits);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    edits.extend(assignment_edits);
+    apply_edits(src, &toks, innermost_edits(edits))
 }
 
 /// Splits a call's argument list at top-level commas.
@@ -996,122 +1645,188 @@ fn split_args(toks: &[Tok<'_>], open: usize, close: usize) -> Vec<(usize, usize)
 ///
 /// Operates on the whole source because the decision depends on declared types, and leaves the
 /// line count and every non-rewritten byte alone so driver diagnostics still line up.
-/// Name of the helper [`rewrite_int_mod`] introduces at the call sites it rewrites.
-const INT_MOD_HELPER: &str = "rust_mod_int";
-
-/// The helper body, injected into a translated shader that needs it.
-///
-/// GLSL ES has no integer `mod`: only `float mod(float, float)`, and ES does not convert an
-/// integer to float implicitly, so `mod(blockEntityId - 10000, 0)` matches no overload. Desktop
-/// GLSL 4.0 and later do provide integer `mod`, which is where shader packs pick the habit up.
-/// This reproduces it exactly: GLSL defines `mod` as `x - y * floor(x / y)`, and integer division
-/// truncates toward zero, so the truncated remainder needs one sign fixup to become a floored
-/// one. It stays in integer arithmetic, so no precision is lost on large coordinates.
-const INT_MOD_HELPER_BODY: &str = "\
-int rust_mod_int(int x, int y) {
-int r = x - y * (x / y);
-return (r != 0 && ((r < 0) != (y < 0))) ? r + y : r;
-}
-";
-
-/// Rewrites calls to `mod` whose arguments are all integers, and reports whether it did.
-///
-/// A float `mod` is left alone: ES provides it. The decision is made after
-/// [`widen_int_literals`] has run, so a call that began with one float argument has already had
-/// its integer siblings widened and is now a float call.
-pub(crate) fn rewrite_int_mod(src: &str) -> (String, bool) {
+/// Rewrites integer `mod` calls to a collision-free helper name. GLSL ES 3.00 has integer
+/// remainder operators but no integer `mod` overload; signed `mod` differs from `%` for mixed
+/// signs, while unsigned values can use `%` directly. Unknown, mixed, or floating argument types
+/// are left to the real compiler rather than guessed.
+pub(crate) fn rewrite_int_mod(src: &str, use_300: bool) -> (String, Option<String>) {
     let declared = collect_declared(src);
-    let mut out = String::with_capacity(src.len() + 16);
-    let mut rewritten_any = false;
-    for line in src.lines() {
-        let toks = tokenize(line);
-        // Only a `mod` that starts the line's expression can be a bare call; anything with a
-        // receiver is a method-like construct this pass does not model.
-        let mut cursor = 0;
-        for index in 0..toks.len() {
-            if toks[index].kind != Kind::Ident
-                || toks[index].text != "mod"
-                || !toks.get(index + 1).is_some_and(|t| t.is_punct('('))
-            {
-                continue;
-            }
-            // A `.` in front means this is a member access rather than the builtin.
-            if index > 0 && toks[index - 1].is_punct('.') {
-                continue;
-            }
-            let Some(close) = matching_forward(&toks, index + 1, '(', ')') else {
-                continue;
-            };
-            let args = split_args(&toks, index + 1, close);
-            if args.is_empty() {
-                continue;
-            }
-            let span = |range: (usize, usize)| &line[toks[range.0].start..toks[range.1 - 1].end];
-            // Any float in the argument list means ES's own float overload already applies.
-            if args.iter().any(|arg| declared.holds_float(span(*arg))) {
-                continue;
-            }
-            out.push_str(&line[cursor..toks[index].start]);
-            out.push_str(INT_MOD_HELPER);
-            cursor = toks[index].start + 3;
-            rewritten_any = true;
+    let code = mask_source_for_analysis(src);
+    let toks = tokenize(&code);
+    let source_tokens = tokenize(src);
+    let mut mod_calls = Vec::new();
+    let mut user_mod_function = false;
+
+    for index in 0..toks.len() {
+        if toks[index].kind != Kind::Ident
+            || toks[index].text != "mod"
+            || !toks.get(index + 1).is_some_and(|t| t.is_punct('('))
+        {
+            continue;
         }
-        out.push_str(&line[cursor..]);
-        out.push('\n');
+        if index > 0 && toks[index - 1].is_punct('.') {
+            continue;
+        }
+        let Some(close) = matching_forward(&toks, index + 1, '(', ')') else {
+            continue;
+        };
+        let after = toks.get(close + 1);
+        if after.is_some_and(|t| t.is_punct('{') || t.is_punct(';'))
+            && index > 0
+            && (numeric_type(toks[index - 1].text).is_some() || toks[index - 1].text == "void")
+        {
+            user_mod_function = true;
+            continue;
+        }
+        let args = split_args(&toks, index + 1, close);
+        if args.len() != 2 {
+            continue;
+        }
+        let Some(left) = infer_tokens(&declared, &toks[args[0].0..args[0].1]) else { continue };
+        let Some(right) = infer_tokens(&declared, &toks[args[1].0..args[1].1]) else { continue };
+        if left.array_depth != 0 || right.array_depth != 0 || left.ty != right.ty {
+            continue;
+        }
+        let signed = matches!(left.ty, Ty::IntScalar | Ty::IntVector(_));
+        let unsigned = matches!(left.ty, Ty::UIntScalar | Ty::UIntVector(_));
+        if signed || (use_300 && unsigned) {
+            mod_calls.push(index);
+        }
     }
-    (out, rewritten_any)
+
+    if user_mod_function || mod_calls.is_empty() {
+        return (src.to_string(), None);
+    }
+
+    let mut suffix = 0usize;
+    let helper_name = loop {
+        let candidate = if suffix == 0 {
+            "rustgl_mod_int".to_string()
+        } else {
+            format!("rustgl_mod_int_{suffix}")
+        };
+        if !source_tokens
+            .iter()
+            .any(|tok| tok.kind == Kind::Ident && tok.text == candidate)
+        {
+            break candidate;
+        }
+        suffix += 1;
+    };
+
+    let mut out = String::with_capacity(src.len() + mod_calls.len() * helper_name.len());
+    let mut cursor = 0usize;
+    for index in mod_calls {
+        let start = toks[index].start;
+        let end = toks[index].end;
+        out.push_str(&src[cursor..start]);
+        out.push_str(&helper_name);
+        cursor = end;
+    }
+    out.push_str(&src[cursor..]);
+    (out, Some(helper_name))
 }
 
-/// The helper definition to inject into a shader that [`rewrite_int_mod`] rewrote.
-pub(crate) fn int_mod_helper() -> &'static str {
-    INT_MOD_HELPER_BODY
+/// Overloads implementing desktop integer `mod` in GLES. Signed values use the floored
+/// remainder identity as GLSL `mod`; unsigned values are non-negative and `%` is equivalent.
+pub(crate) fn int_mod_helper(name: &str, use_300: bool) -> String {
+    // Keep the scalar implementation compatible with ESSL 1.00, where integer `%` is not
+    // available. Integer division truncates toward zero; the sign correction makes this match
+    // desktop GLSL's floored integer `mod` behavior.
+    let mut body = format!(
+        "int {name}(int x, int y) {{\nint r = x - y * (x / y);\nreturn (r != 0 && ((r < 0) != (y < 0))) ? r + y : r;\n}}\n"
+    );
+    let component_names = ["x", "y", "z", "w"];
+    for n in 2..=4 {
+        let signed = component_names[..n]
+            .iter()
+            .map(|component| format!("{name}(x.{component}, y.{component})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            "ivec{n} {name}(ivec{n} x, ivec{n} y) {{ return ivec{n}({signed}); }}\n"
+        ));
+    }
+    if use_300 {
+        body.push_str(&format!(
+            "uint {name}(uint x, uint y) {{ return x - y * (x / y); }}\n"
+        ));
+        for n in 2..=4 {
+            let unsigned = component_names[..n]
+                .iter()
+                .map(|component| format!("{name}(x.{component}, y.{component})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            body.push_str(&format!(
+                "uvec{n} {name}(uvec{n} x, uvec{n} y) {{ return uvec{n}({unsigned}); }}\n"
+            ));
+        }
+    }
+    body
 }
 
-/// Widen only scalar-float input parameters of unambiguous user functions.
-/// Unlike guessing from a function's return type, this preserves integer indices,
-/// out/inout arguments and overloads. Calls and declarations can span lines.
+/// Widen only scalar-float input parameters of unambiguous user functions. Overloads with
+/// different parameter shapes, out/inout arguments and arrays are left unchanged.
 fn widen_user_arguments(src: &str, declared: &Declared) -> String {
-    // Keep byte offsets while excluding preprocessor text from declaration matching.
-    let code: String = src.split_inclusive('\n').map(|line| {
-        if line.trim_start().starts_with('#') { " ".repeat(line.len()) } else { line.to_string() }
-    }).collect();
-    let toks: Vec<_> = tokenize(&code).into_iter()
-        .filter(|t| !(t.text.starts_with("//") || t.text.starts_with("/*"))).collect();
-    let mut signatures: HashMap<&str, Option<Vec<bool>>> = HashMap::new();
+    let code = mask_source_for_analysis(src);
+    let toks = tokenize(&code);
+    let mut signatures: HashMap<&str, Option<Vec<(bool, String)>>> = HashMap::new();
     for i in 1..toks.len().saturating_sub(1) {
-        if toks[i].kind != Kind::Ident || !toks[i + 1].is_punct('(') { continue; }
-        let prev = toks[i - 1].text;
-        if !(FLOAT_TYPES.contains(&prev) || INT_SCALAR_TYPES.contains(&prev)
-            || INT_VECTOR_TYPES.iter().any(|(ty, _)| *ty == prev) || matches!(prev, "void" | "bool")) { continue; }
-        let Some(close) = matching_forward(&toks, i + 1, '(', ')') else { continue; };
-        if !toks.get(close + 1).is_some_and(|t| t.is_punct('{') || t.is_punct(';')) { continue; }
-        let params: Vec<bool> = split_args(&toks, i + 1, close).iter().map(|&(a, b)| {
-            let p = &toks[a..b];
-            p.iter().any(|t| t.text == "float") &&
-                !p.iter().any(|t| matches!(t.text, "out" | "inout" | "["))
-        }).collect();
-        signatures.entry(toks[i].text).and_modify(|prior| {
-            if prior.as_ref() != Some(&params) { *prior = None; }
-        }).or_insert(Some(params));
+        if toks[i].kind != Kind::Ident || !toks[i + 1].is_punct('(') {
+            continue;
+        }
+        let return_type = toks[i - 1].text;
+        if !(numeric_type(return_type).is_some() || matches!(return_type, "void" | "bool")) {
+            continue;
+        }
+        let Some(close) = matching_forward(&toks, i + 1, '(', ')') else { continue };
+        if !toks.get(close + 1).is_some_and(|t| t.is_punct('{') || t.is_punct(';')) {
+            continue;
+        }
+        let params: Vec<(bool, String)> = split_args(&toks, i + 1, close)
+            .iter()
+            .map(|&(a, b)| {
+                let p = &toks[a..b];
+                let param_type = p
+                    .iter()
+                    .find(|t| numeric_type(t.text).is_some() || t.text == "bool")
+                    .map_or("unknown", |t| t.text);
+                let out_like = p.iter().any(|t| matches!(t.text, "out" | "inout"));
+                let array = p.iter().any(|t| t.is_punct('['));
+                let float_input = param_type == "float" && !out_like && !array;
+                let shape = format!("{param_type}:{out_like}:{array}");
+                (float_input, shape)
+            })
+            .collect();
+        signatures
+            .entry(toks[i].text)
+            .and_modify(|prior| {
+                if prior.as_ref() != Some(&params) {
+                    *prior = None;
+                }
+            })
+            .or_insert(Some(params));
     }
+
     let mut insertions = Vec::new();
     for i in 0..toks.len().saturating_sub(1) {
-        if !toks[i + 1].is_punct('(') { continue; }
-        let Some(Some(params)) = signatures.get(toks[i].text) else { continue; };
-        let Some(close) = matching_forward(&toks, i + 1, '(', ')') else { continue; };
+        if toks[i].kind != Kind::Ident || !toks[i + 1].is_punct('(') {
+            continue;
+        }
+        let Some(Some(params)) = signatures.get(toks[i].text) else { continue };
+        let Some(close) = matching_forward(&toks, i + 1, '(', ')') else { continue };
         let args = split_args(&toks, i + 1, close);
-        if args.len() != params.len() { continue; }
-        for ((a, b), float_input) in args.into_iter().zip(params) {
-            if !float_input || a == b { continue; }
+        if args.len() != params.len() {
+            continue;
+        }
+        for ((a, b), (float_input, _shape)) in args.into_iter().zip(params.iter()) {
+            if !*float_input || a == b {
+                continue;
+            }
             let text = &code[toks[a].start..toks[b - 1].end];
-            // Only scalar integer expressions: a vector must not become its first component.
-            let scalar_arithmetic = toks[a..b].iter().all(|t| match t.kind {
-                Kind::IntLit => true,
-                Kind::Ident => declared.int_scalars.contains(t.text),
-                Kind::Punct => matches!(t.text, "+" | "-" | "*" | "/" | "%" | "(" | ")" | "&" | "|" | "^" | "~" | "<<" | ">>"),
-                _ => false,
-            });
-            if matches!(declared.retype_of(text), Some(Edit::FloatCast)) || scalar_arithmetic {
+            // A scalar integer expression can widen to float; integer vectors and unknown names
+            // cannot be silently reduced to their first component.
+            if matches!(declared.retype_of(text), Some(Edit::FloatCast)) {
                 insertions.push((toks[a].start, "float("));
                 insertions.push((toks[b - 1].end, ")"));
             }
@@ -1120,28 +1835,25 @@ fn widen_user_arguments(src: &str, declared: &Declared) -> String {
     insertions.sort_by_key(|(at, _)| *at);
     insertions.dedup();
     let mut out = src.to_string();
-    for (at, text) in insertions.into_iter().rev() { out.insert_str(at, text); }
+    for (at, text) in insertions.into_iter().rev() {
+        out.insert_str(at, text);
+    }
     out
 }
 
 pub(crate) fn widen_int_literals(src: &str) -> String {
     let declared = collect_declared(src);
     let mut current = widen_user_arguments(src, &declared);
-    // Types propagate through an expression, and each round only sees the text as it was when
-    // it started: in `f * 2 - 1` the `2` is widened first because `f` is a float, and only the
-    // next round sees that the product is a float and so is the subtraction. Each round is
-    // idempotent -- a widened literal is already a float, so nothing is rewritten twice -- and
-    // every round that changes something strictly adds a `.0`, so this terminates.
-    for _ in 0..8 {
-        let mut out = String::with_capacity(current.len() + 128);
-        for line in current.lines() {
-            out.push_str(&widen_line(line, &declared));
-            out.push('\n');
-        }
-        if out == current {
+    // Type inference sees complete expressions, so conversions do not depend on a fixed number
+    // of textual propagation rounds. Keep a bounded fixed-point loop as a safeguard for edits
+    // whose new constructor exposes another directly inferable context.
+    let max_passes = tokenize(&mask_source_for_analysis(&current)).len().saturating_add(1);
+    for _ in 0..max_passes {
+        let next = widen_source_once(&current, &declared);
+        if next == current {
             break;
         }
-        current = out;
+        current = next;
     }
     current
 }
@@ -1167,7 +1879,7 @@ mod tests {
         assert!(!out.contains("50.0"), "{out}");
     }
 
-/// An integer `mod` is legal on desktop and absent from ES, but that is a missing builtin
+    /// An integer `mod` is legal on desktop and absent from ES, but that is a missing builtin
     /// rather than a conversion: nothing in this expression is a float to convert.
     #[test]
     fn integer_mod_arguments_are_left_alone() {
@@ -1177,28 +1889,92 @@ mod tests {
 
     #[test]
     fn integer_mod_call_is_retargeted_to_the_helper() {
-        let (out, changed) =
-            rewrite_int_mod("uniform int blockEntityId;\nint blockID = int(mod(max(blockEntityId - 10000, 0), 10000));\n");
-        assert!(changed);
-        assert!(out.contains("rust_mod_int(max(blockEntityId - 10000, 0), 10000)"), "{out}");
+        let (out, helper) =
+            rewrite_int_mod("uniform int blockEntityId;\nint blockID = int(mod(max(blockEntityId - 10000, 0), 10000));\n", true);
+        assert_eq!(helper.as_deref(), Some("rustgl_mod_int"));
+        assert!(out.contains("rustgl_mod_int(max(blockEntityId - 10000, 0), 10000)"), "{out}");
     }
 
     /// ES does provide `float mod(float, float)`, so a call that already takes floats must be
     /// left to the driver.
     #[test]
+    fn integer_mod_helper_is_valid_for_essl_100_and_300() {
+        let es100 = int_mod_helper("rustgl_mod_int", false);
+        assert!(es100.contains("int r = x - y * (x / y);"), "{es100}");
+        assert!(es100.contains("ivec4 rustgl_mod_int"), "{es100}");
+        assert!(!es100.contains("uint"), "{es100}");
+        assert!(!es100.contains('%'), "{es100}");
+
+        let es300 = int_mod_helper("rustgl_mod_int", true);
+        assert!(es300.contains("uint rustgl_mod_int"), "{es300}");
+        assert!(es300.contains("uvec4 rustgl_mod_int"), "{es300}");
+        assert!(!es300.contains('%'), "{es300}");
+    }
+
+    #[test]
+    fn integer_mod_helper_name_avoids_shader_identifiers() {
+        let (out, helper) = rewrite_int_mod(
+            "uniform int rustgl_mod_int;\nint f(){ return mod(rustgl_mod_int, 3); }\n",
+            true,
+        );
+        assert_eq!(helper.as_deref(), Some("rustgl_mod_int_1"));
+        assert!(out.contains("rustgl_mod_int_1(rustgl_mod_int, 3)"), "{out}");
+    }
+
+    #[test]
+    fn integer_mod_helper_name_avoids_macro_identifiers() {
+        let (out, helper) = rewrite_int_mod(
+            "#define rustgl_mod_int(a, b) (a)\nuniform int mask;\nint f(){ return mod(mask, 3); }\n",
+            true,
+        );
+        assert_eq!(helper.as_deref(), Some("rustgl_mod_int_1"));
+        assert!(out.contains("rustgl_mod_int_1(mask, 3)"), "{out}");
+    }
+
+    #[test]
+    fn unsigned_integer_mod_requires_essl_300() {
+        let src = "uniform uint mask;\nuint f(){ return mod(mask, 3u); }\n";
+        let (es100, helper) = rewrite_int_mod(src, false);
+        assert!(helper.is_none(), "{es100}");
+        assert_eq!(es100, src);
+
+        let (es300, helper) = rewrite_int_mod(src, true);
+        assert!(helper.is_some(), "{es300}");
+        assert!(es300.contains("rustgl_mod_int(mask, 3u)"), "{es300}");
+    }
+
+    #[test]
+    fn texture_return_types_follow_sampler_kind_and_dimension() {
+        let float_texture = widen(
+            "uniform sampler2D colorTex;\nfloat f(){ return texture2D(colorTex, vec2(0.0)).x * 2; }\n",
+        );
+        assert!(float_texture.contains("* 2.0"), "{float_texture}");
+
+        let int_texture = widen(
+            "uniform isampler3D volume;\nvoid main(){ vec4 value = texture(volume, vec3(0.0)); }\n",
+        );
+        assert!(int_texture.contains("vec4(texture(volume, vec3(0.0)))"), "{int_texture}");
+
+        let texture_size = widen(
+            "uniform sampler3D volume;\nvoid main(){ vec3 size = textureSize(volume, 0); }\n",
+        );
+        assert!(texture_size.contains("vec3(textureSize(volume, 0))"), "{texture_size}");
+    }
+
+    #[test]
     fn float_mod_call_is_left_to_es() {
-        let (out, changed) = rewrite_int_mod("float f = mod(1.5, 2.0);\n");
-        assert!(!changed, "{out}");
+        let (out, helper) = rewrite_int_mod("float f = mod(1.5, 2.0);\n", true);
+        assert!(helper.is_none(), "{out}");
         assert!(out.contains("mod(1.5, 2.0)"), "{out}");
     }
 
     /// `a.mod(x)` is a member access, not the builtin.
     #[test]
     fn mod_member_access_is_left_alone() {
-        let (out, changed) = rewrite_int_mod("int f(){ return tex.mod(4); }\n");
-        assert!(!changed, "{out}");
+        let (out, helper) = rewrite_int_mod("int f(){ return tex.mod(4); }\n", true);
+        assert!(helper.is_none(), "{out}");
     }
-#[test]
+    #[test]
     fn int_literal_beside_float_constant_is_widened() {
         let out = widen("const float pi = 3.1415927;\nfloat f(){ return sin(2 * pi * 0.5); }\n");
         assert!(out.contains("2.0 * pi"), "{out}");
@@ -1226,6 +2002,32 @@ mod tests {
     }
 
     #[test]
+    fn integer_ternary_is_retargeted_by_float_assignment() {
+        let out = widen(
+            "in bool condition;\nvoid main(){ float value = condition ? 1 : -1; }\n",
+        );
+        assert!(out.contains("condition ? 1.0 : -1.0"), "{out}");
+    }
+
+    #[test]
+    fn nested_integer_ternaries_retarget_every_branch() {
+        let out = widen(
+            "in bool first; in bool second; void main(){ float value = first ? 1 : second ? 2 : -1; }\n",
+        );
+        assert!(
+            out.contains("first ? 1.0 : second ? 2.0 : -1.0"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn integer_ternary_mixed_with_float_is_retargeted_branchwise() {
+        let out = widen("in bool condition;\nfloat f(){ return gl_Position.x * (condition ? 1 : -1); }\n");
+        assert!(out.contains("condition ? 1.0 : -1.0"), "{out}");
+        assert!(!out.contains("float((condition"), "{out}");
+    }
+
+    #[test]
     fn int_literal_as_float_argument_is_widened() {
         let out = widen("in vec4 mc_Entity;\nfloat f(){ return mod(max(mc_Entity.x - 10000.0, 0), 10000); }\n");
         assert!(out.contains("max(mc_Entity.x - 10000.0, 0.0)"), "{out}");
@@ -1241,6 +2043,25 @@ mod tests {
         assert!(
             out.contains("clamp(int(alpha * 255.0), 0, 255)"),
             "integer clamp bounds were widened to float: {out}"
+        );
+    }
+
+    #[test]
+    fn assignment_conversion_preserves_nested_float_builtin_argument_edits() {
+        let out = widen(
+            "int quantize(float value);\nfloat result = quantize(sin(1));\n",
+        );
+        assert!(out.contains("float(quantize(sin(1.0)))"), "{out}");
+    }
+
+    #[test]
+    fn outer_builtin_cast_preserves_nested_builtin_rewrites() {
+        let out = widen(
+            "int quantize(float value);\nfloat result = sin(quantize(sin(1)));\n",
+        );
+        assert!(
+            out.contains("sin(float(quantize(sin(1.0))))"),
+            "{out}"
         );
     }
 
@@ -1326,6 +2147,18 @@ mod tests {
         // macro body must survive.
         let src = "#define SHIFTS 1 << 3\nfloat f(){ return 2.0; }\n";
         assert_eq!(widen(src), src);
+    }
+
+    #[test]
+    fn continued_preprocessor_directives_do_not_enter_type_inference() {
+        let src = r#"#define DECLARE_AMOUNT \
+float amount
+uniform int amount;
+float f(){ return amount * 2.0; }
+"#;
+        let out = widen(src);
+        assert!(out.starts_with(src.split("uniform int amount;").next().unwrap()), "{out}");
+        assert!(out.contains("float(amount) * 2.0"), "{out}");
     }
 
     #[test]

@@ -58,7 +58,7 @@
     {
       "path": "crates/shader-translate/src/numeric.rs",
       "upstreamBlob": "328835fa18d182e08c4bfb605e4c7cc802547109",
-      "summary": "numeric widening respects explicit float and integer constructors plus known integer-returning calls; integer clamp bounds remain integral when the first argument is explicitly converted to int, while float clamp bounds still widen; constructor arguments are not misread as declarations"
+      "summary": "whole-source, comment/directive-masked expression typing retargets mixed numeric operators, assignments, built-in arguments and scalar-float user parameters without misreading constructor arguments as declarations; explicit constructors and unambiguous integer-returning functions preserve overload choice, integer clamp bounds stay integral, float clamp bounds widen, nested ternaries convert result arms, texture return types follow declared sampler kind/dimension, and integer mod calls use collision-free helpers with unsigned overloads only for ES 3.00"
     },
     {
       "path": "crates/shader-translate/src/lib.rs",

@@ -1814,7 +1814,7 @@ pub fn translate_for_gles(
     // After the widening, so a `mod` that started with one float argument has already become a
     // float call and is left for ES's own overload; what is left taking integers is retargeted
     // to the helper, which is injected only when something actually needed it.
-    let (mod_rewritten_source, needs_int_mod) = numeric::rewrite_int_mod(&widened_source);
+    let (mod_rewritten_source, int_mod_helper) = numeric::rewrite_int_mod(&widened_source, use_300);
     // Before the per-line rewrite below, which turns texture2D() into texture(): the sampler
     // has to be renamed while it still carries the name it declared.
     let unshadowed_source = if use_300 {
@@ -1865,8 +1865,8 @@ pub fn translate_for_gles(
     if use_300 && compat::needs_fma_macro(src) {
         out.push_str(compat::FMA_MACRO);
     }
-    if needs_int_mod {
-        out.push_str(numeric::int_mod_helper());
+    if let Some(helper_name) = int_mod_helper.as_deref() {
+        out.push_str(&numeric::int_mod_helper(helper_name, use_300));
         out.push('\n');
     }
     if needs_frag_out {
